@@ -134,6 +134,13 @@ function AdminDashboardContent() {
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
+  const [navigatingCaseId, setNavigatingCaseId] = useState<string | null>(null);
+
+  const handleOpenCase = (caseId: string) => {
+    if (navigatingCaseId) return;
+    setNavigatingCaseId(caseId);
+    router.push(`/dashboard/admin/caso/${caseId}`);
+  };
 
   const isStaff = profile?.role === "admin" || profile?.role === "advisor";
 
@@ -752,6 +759,16 @@ function AdminDashboardContent() {
 
   return (
     <div className="space-y-8 font-sans">
+      {navigatingCaseId && (
+        <div
+          role="progressbar"
+          aria-label="Cargando expediente"
+          className="fixed top-0 left-0 right-0 z-50 h-1 bg-brand-charcoal/10 overflow-hidden"
+        >
+          <div className="h-full w-2/3 bg-brand-red animate-pulse rounded-r-full transition-all duration-500" />
+        </div>
+      )}
+
       {feedback && (
         <div className="flex items-center justify-between gap-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-4 text-xs font-semibold text-emerald-700 transition-all">
           <div className="flex items-center gap-3">
@@ -927,13 +944,21 @@ function AdminDashboardContent() {
                         )}
                         <button
                           type="button"
-                          onClick={() =>
-                            router.push(`/dashboard/admin/caso/${app.id}`)
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-full bg-brand-red px-4 py-2 text-xs font-semibold text-white hover:bg-brand-red/90 transition-all"
+                          disabled={Boolean(navigatingCaseId)}
+                          onClick={() => handleOpenCase(app.id)}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-brand-red px-4 py-2 text-xs font-semibold text-white hover:bg-brand-red/90 disabled:opacity-70 transition-all cursor-pointer"
                         >
-                          <FolderKanban className="h-3.5 w-3.5" />
-                          <span>Gestionar Caso</span>
+                          {navigatingCaseId === app.id ? (
+                            <>
+                              <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                              <span>Abriendo...</span>
+                            </>
+                          ) : (
+                            <>
+                              <FolderKanban className="h-3.5 w-3.5" />
+                              <span>Gestionar Caso</span>
+                            </>
+                          )}
                         </button>
                       </div>
                     </div>
@@ -1015,12 +1040,18 @@ function AdminDashboardContent() {
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
-                          router.push(`/dashboard/admin/caso/${app.id}`)
-                        }
-                        className="inline-flex items-center justify-center rounded-full border border-brand-charcoal/15 bg-brand-white px-4 py-2.5 text-xs font-semibold text-brand-charcoal hover:bg-brand-platinum transition-all"
+                        disabled={Boolean(navigatingCaseId)}
+                        onClick={() => handleOpenCase(app.id)}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-full border border-brand-charcoal/15 bg-brand-white px-4 py-2.5 text-xs font-semibold text-brand-charcoal hover:bg-brand-platinum disabled:opacity-70 transition-all cursor-pointer"
                       >
-                        <span>Ver Caso</span>
+                        {navigatingCaseId === app.id ? (
+                          <>
+                            <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-brand-charcoal border-t-transparent" />
+                            <span>Abriendo...</span>
+                          </>
+                        ) : (
+                          <span>Ver Caso</span>
+                        )}
                       </button>
                     </div>
                   </div>
@@ -1097,13 +1128,21 @@ function AdminDashboardContent() {
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
-                          router.push(`/dashboard/admin/caso/${app.id}`)
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-full bg-brand-red px-5 py-2 text-xs font-semibold text-white hover:bg-brand-red/90 transition-all shadow-sm"
+                        disabled={Boolean(navigatingCaseId)}
+                        onClick={() => handleOpenCase(app.id)}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-brand-red px-5 py-2 text-xs font-semibold text-white hover:bg-brand-red/90 disabled:opacity-70 transition-all shadow-sm cursor-pointer"
                       >
-                        <FolderKanban className="h-3.5 w-3.5" />
-                        <span>Gestionar Caso</span>
+                        {navigatingCaseId === app.id ? (
+                          <>
+                            <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                            <span>Abriendo...</span>
+                          </>
+                        ) : (
+                          <>
+                            <FolderKanban className="h-3.5 w-3.5" />
+                            <span>Gestionar Caso</span>
+                          </>
+                        )}
                       </button>
                       <a
                         href={`/dashboard/admin/caso/${app.id}`}
@@ -1289,15 +1328,21 @@ function AdminDashboardContent() {
                         {activeApp && (
                           <button
                             type="button"
-                            onClick={() =>
-                              router.push(
-                                `/dashboard/admin/caso/${activeApp.id}`
-                              )
-                            }
-                            className="inline-flex items-center gap-1.5 rounded-full bg-brand-red px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand-red/90 transition-all"
+                            disabled={Boolean(navigatingCaseId)}
+                            onClick={() => handleOpenCase(activeApp.id)}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-brand-red px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand-red/90 disabled:opacity-70 transition-all cursor-pointer"
                           >
-                            <FolderKanban className="h-3.5 w-3.5" />
-                            <span>Gestionar Caso</span>
+                            {navigatingCaseId === activeApp.id ? (
+                              <>
+                                <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                                <span>Abriendo...</span>
+                              </>
+                            ) : (
+                              <>
+                                <FolderKanban className="h-3.5 w-3.5" />
+                                <span>Gestionar Caso</span>
+                              </>
+                            )}
                           </button>
                         )}
                         {profile?.role === "admin" && (

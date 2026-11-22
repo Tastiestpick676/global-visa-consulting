@@ -204,7 +204,7 @@ const FAQ_LIST = [
 ];
 
 export default function LandingPage() {
-  const { user, profile, loading, isTwoFactorVerified } = useAuth();
+  const { user, profile, isTwoFactorVerified } = useAuth();
 
   const [activeSection, setActiveSection] = useState<string>("");
   const [isScrolled, setIsScrolled] = useState(false);
@@ -339,11 +339,9 @@ export default function LandingPage() {
               className="inline-flex items-center justify-center gap-1.5 rounded-full border border-brand-charcoal/15 bg-brand-platinum/70 hover:bg-brand-charcoal hover:text-white px-4 py-2.5 text-xs font-bold text-brand-charcoal transition-all min-w-[132px]"
             >
               <Lock className="h-3.5 w-3.5 text-brand-red shrink-0" />
-              {loading ? (
-                <span className="h-3.5 w-20 rounded-full bg-brand-charcoal/15 animate-skeleton" />
-              ) : (
-                <span>{user ? "Ir a mi Portal" : "Portal Clientes"}</span>
-              )}
+              <span>
+                {isFullyAuthenticated ? "Ir a mi Portal" : "Portal Clientes"}
+              </span>
             </Link>
 
             <a
@@ -443,13 +441,11 @@ export default function LandingPage() {
                   href={portalHref}
                   className="inline-flex items-center justify-center gap-2 rounded-full border-2 border-brand-charcoal/15 bg-brand-white px-7 py-4 text-xs sm:text-sm font-bold text-brand-charcoal hover:border-brand-charcoal transition-all min-w-[175px]"
                 >
-                  {loading ? (
-                    <span className="h-4 w-28 rounded-full bg-brand-charcoal/15 animate-skeleton" />
-                  ) : (
-                    <span>
-                      {user ? "Abrir mi Expediente" : "Conocer el Portal"}
-                    </span>
-                  )}
+                  <span>
+                    {isFullyAuthenticated
+                      ? "Abrir mi Expediente"
+                      : "Conocer el Portal"}
+                  </span>
                 </Link>
               </div>
 

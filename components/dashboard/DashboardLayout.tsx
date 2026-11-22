@@ -369,17 +369,17 @@ function DashboardLayoutInner({ children }: { children: ReactNode }) {
     }
   };
 
-    const handleSignOut = async () => {
-        if (isSigningOut) return;
-     setMobileMenuOpen(false);
-     setNotifOpen(false);
-     setIsSigningOut(true);
-     try {
-       await signOut();
-     }  finally {
+  const handleSignOut = async () => {
+    if (isSigningOut) return;
+    setMobileMenuOpen(false);
+    setNotifOpen(false);
+    setIsSigningOut(true);
+    try {
+      await signOut();
+    } finally {
       window.location.replace("/login");
     }
-    };
+  };
 
   const showClientMenu = !isStaff || simulateClientView;
   const avatarUrl =
@@ -676,17 +676,17 @@ function DashboardLayoutInner({ children }: { children: ReactNode }) {
               </button>
             )}
 
-            <div className="truncate">
-              <h1 className="font-display text-base sm:text-lg font-bold text-brand-charcoal truncate">
+            <div className="min-w-0">
+              <h1 className="font-display text-base sm:text-lg font-bold text-brand-charcoal leading-tight">
                 {pathname.startsWith("/dashboard/perfil")
                   ? "Perfil de Cuenta & Expediente 360°"
                   : pathname.startsWith("/dashboard/admin")
-                  ? "Centro de Gobernanza & Operaciones — Global Visa Consulting"
+                  ? "Centro de Gobernanza & Operaciones"
                   : !showClientMenu
                   ? "Consola de Asesor — Gestión de Casos"
                   : application?.visaType || "Portal de Gestión Migratoria"}
               </h1>
-              <p className="text-[11px] sm:text-xs text-brand-charcoal/75 truncate">
+              <p className="text-[11px] sm:text-xs text-brand-charcoal/75 leading-snug mt-0.5">
                 {!showClientMenu || pathname.startsWith("/dashboard/admin") ? (
                   <span>
                     Sesión iniciada como{" "}
