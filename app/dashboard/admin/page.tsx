@@ -1,7 +1,7 @@
 // app/dashboard/admin/page.tsx
 "use client";
 
-import { useState, useEffect, Suspense } from "react";
+import { useState, useEffect, Suspense, useTransition } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import {
   DashboardLayout,
@@ -25,6 +25,7 @@ import {
   deleteObject,
 } from "firebase/storage";
 import {
+  AddOnType,
   ConsularResourceItem,
   DestinationCountry,
   PlanTier,
@@ -37,9 +38,11 @@ import {
   VisaApplication,
 } from "@/types/visa";
 import {
+  ADDON_CATALOG,
   buildAuditLogEntry,
   calculateApplicationMetrics,
   formatDisplayName,
+  getAddOnLabel,
   recordSystemLog,
   sendInternalNotification,
 } from "@/lib/firebase/db";
@@ -116,6 +119,7 @@ function AdminDashboardContent() {
   const [clientDestination, setClientDestination] =
     useState<DestinationCountry>("USA");
   const [clientPlan, setClientPlan] = useState<PlanTier>("Priority Pro");
+  const [clientAddOns, setClientAddOns] = useState<AddOnType[]>([]);
 
   // Formulario Alta de Staff (Asesor / Admin)
   const [staffEmail, setStaffEmail] = useState("");
@@ -134,19 +138,60 @@ function AdminDashboardContent() {
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
+
+  const [isPendingNavigation, startNavigation] = useTransition();
   const [navigatingCaseId, setNavigatingCaseId] = useState<string | null>(null);
 
   const handleOpenCase = (caseId: string) => {
-    if (navigatingCaseId) return;
+    if (isPendingNavigation) return;
     setNavigatingCaseId(caseId);
-    router.push(`/dashboard/admin/caso/${caseId}`);
+    startNavigation(() => {
+      router.push(`/dashboard/admin/caso/${caseId}`);
+    });
   };
+
+  const isOpeningCase = (caseId: string) =>
+    isPendingNavigation && navigatingCaseId === caseId;
+
+  const handleDestinationChange = (nextDest: DestinationCountry) => {
+    setClientDestination(nextDest);
+    if (nextDest === "JAPAN") {
+      if (clientPlan === "Adelanto de Cita") {
+        setClientPlan("Priority Pro");
+      }
+      setClientAddOns((prev) => prev.filter((a) => a !== "adelanto_cita"));
+    }
+  };
+
+  const handlePlanChange = (nextPlan: PlanTier) => {
+    setClientPlan(nextPlan);
+    if (nextPlan === "Adelanto de Cita") {
+      setClientAddOns((prev) => prev.filter((a) => a !== "adelanto_cita"));
+    }
+  };
+
+  const toggleClientAddOn = (addon: AddOnType) => {
+    setClientAddOns((prev) =>
+      prev.includes(addon) ? prev.filter((a) => a !== addon) : [...prev, addon]
+    );
+  };
+
+  const availableAddOnsForNewClient = (
+    Object.values(ADDON_CATALOG) as (typeof ADDON_CATALOG)[AddOnType][]
+  ).filter((item) => {
+    if (!item.allowedDestinations.includes(clientDestination)) return false;
+    if (clientPlan === "Adelanto de Cita" && item.id === "adelanto_cita") {
+      return false;
+    }
+    return true;
+  });
 
   const isStaff = profile?.role === "admin" || profile?.role === "advisor";
 
   useEffect(() => {
     setFeedback("");
     setErrorMsg("");
+    setNavigatingCaseId(null);
   }, [activeTab]);
 
   useEffect(() => {
@@ -214,7 +259,6 @@ function AdminDashboardContent() {
         });
       } catch {}
 
-      // Extraer Trazabilidad de Expedientes & Bóveda PII desde applications.auditLogs
       apps.forEach((app) => {
         const clientLabel = `${formatDisplayName(
           app.formData?.fullName || app.clientName || "Cliente"
@@ -250,7 +294,6 @@ function AdminDashboardContent() {
         });
       });
 
-      // Extraer Eventos de Autenticación / Primer Ingreso desde users
       allUsers.forEach((u) => {
         const synthId = `auth_init_${u.uid}`;
         if (!seenIds.has(synthId) && u.createdAt) {
@@ -270,7 +313,6 @@ function AdminDashboardContent() {
         }
       });
 
-      // Extraer Eventos de Gobernanza IAM desde allowed_emails
       allowed.forEach((a) => {
         const iamId = `iam_allow_${a.email}`;
         if (!seenIds.has(iamId) && a.createdAt) {
@@ -290,7 +332,11 @@ function AdminDashboardContent() {
             targetResource: `${formatDisplayName(a.fullName)} (${a.email})`,
             details: `Acceso habilitado para destino ${
               a.destination || "USA"
-            } • Plan ${a.planTier || "Essential"}.`,
+            } • Plan ${a.planTier || "Essential"}${
+              a.addOns && a.addOns.length > 0
+                ? ` • Add-ons: ${a.addOns.map(getAddOnLabel).join(", ")}`
+                : ""
+            }.`,
           });
         }
       });
@@ -355,8 +401,8 @@ function AdminDashboardContent() {
       await sendInternalNotification(
         app.id,
         `Especialista Asignado: ${cleanAdvisorName}`,
-        `${cleanAdvisorName} ha tomado tu expediente. Ya puedes agendar tu sesión 1-a-1 en la Sala Consular.`,
-        "/dashboard/sala-entrenamiento"
+        `${cleanAdvisorName} ha tomado tu expediente y ya supervisa tu proceso.`,
+        "/dashboard"
       );
 
       setFeedback(
@@ -508,11 +554,17 @@ function AdminDashboardContent() {
         role: "client",
         destination: clientDestination,
         planTier: clientPlan,
+        addOns: clientAddOns,
         createdBy: profile?.email || "staff",
         createdAt: new Date().toISOString(),
       };
 
       await setDoc(doc(db, "allowed_emails", cleanEmail), payload);
+
+      const addOnText =
+        clientAddOns.length > 0
+          ? ` • Add-ons: ${clientAddOns.map(getAddOnLabel).join(", ")}`
+          : "";
 
       await recordSystemLog({
         category: "IAM_GOVERNANCE",
@@ -522,13 +574,14 @@ function AdminDashboardContent() {
         actorName: profile?.fullName || "Staff",
         actorRole: profile?.role || "admin",
         targetResource: `${payload.fullName} (${cleanEmail})`,
-        details: `Cliente autorizado para ruta ${clientDestination} • Plan ${clientPlan}.`,
+        details: `Cliente autorizado para ruta ${clientDestination} • Plan ${clientPlan}${addOnText}.`,
       });
 
       setFeedback(`Cliente ${payload.fullName} registrado con éxito.`);
       setClientEmail("");
       setClientName("");
       setClientPhone("");
+      setClientAddOns([]);
       await fetchBackofficeData();
     } catch {
       setErrorMsg("No se pudo registrar el cliente.");
@@ -687,7 +740,6 @@ function AdminDashboardContent() {
     (a) => a.status === "rejected"
   ).length;
 
-  // Filtrado de Logs para la vista ?tab=logs
   const filteredLogs = systemLogs.filter((entry) => {
     const matchesCategory =
       logSubTab === "ALL" || entry.category === logSubTab;
@@ -759,7 +811,7 @@ function AdminDashboardContent() {
 
   return (
     <div className="space-y-8 font-sans">
-      {navigatingCaseId && (
+      {isPendingNavigation && navigatingCaseId && (
         <div
           role="progressbar"
           aria-label="Cargando expediente"
@@ -879,8 +931,8 @@ function AdminDashboardContent() {
                   Monitor Maestro de Operaciones
                 </h2>
                 <p className="text-xs text-brand-charcoal/70">
-                  El porcentaje de avance se calcula automáticamente según
-                  cuestionario, bóveda y meetings.
+                  El porcentaje de avance se calcula automáticamente según el
+                  plan contratado y el estado del expediente.
                 </p>
               </div>
             </div>
@@ -910,6 +962,18 @@ function AdminDashboardContent() {
                               ? "🇯🇵 Japón"
                               : "🇺🇸 EE. UU."}
                           </span>
+                          <span className="rounded-full bg-brand-white border border-brand-charcoal/15 px-2.5 py-0.5 text-[10px] font-bold text-brand-charcoal">
+                            {app.planTier}
+                          </span>
+                          {Array.isArray(app.addOns) &&
+                            app.addOns.map((addon) => (
+                              <span
+                                key={addon}
+                                className="rounded-full bg-brand-red/10 px-2.5 py-0.5 text-[10px] font-bold text-brand-red"
+                              >
+                                + {getAddOnLabel(addon)}
+                              </span>
+                            ))}
                           <span
                             className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
                               app.status === "approved"
@@ -944,11 +1008,11 @@ function AdminDashboardContent() {
                         )}
                         <button
                           type="button"
-                          disabled={Boolean(navigatingCaseId)}
+                          disabled={isPendingNavigation}
                           onClick={() => handleOpenCase(app.id)}
                           className="inline-flex items-center gap-1.5 rounded-full bg-brand-red px-4 py-2 text-xs font-semibold text-white hover:bg-brand-red/90 disabled:opacity-70 transition-all cursor-pointer"
                         >
-                          {navigatingCaseId === app.id ? (
+                          {isOpeningCase(app.id) ? (
                             <>
                               <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
                               <span>Abriendo...</span>
@@ -1010,11 +1074,16 @@ function AdminDashboardContent() {
                   >
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
-                        <span className="rounded-full bg-brand-charcoal px-2.5 py-0.5 text-[10px] font-bold text-white uppercase">
-                          {app.destination === "JAPAN"
-                            ? "🇯🇵 Japón"
-                            : "🇺🇸 EE. UU."}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded-full bg-brand-charcoal px-2.5 py-0.5 text-[10px] font-bold text-white uppercase">
+                            {app.destination === "JAPAN"
+                              ? "🇯🇵 Japón"
+                              : "🇺🇸 EE. UU."}
+                          </span>
+                          <span className="rounded-full bg-brand-white border border-brand-charcoal/15 px-2.5 py-0.5 text-[10px] font-bold text-brand-charcoal">
+                            {app.planTier}
+                          </span>
+                        </div>
                         <span className="text-xs font-bold text-brand-red">
                           Avance: {m.progressPercentage}%
                         </span>
@@ -1040,11 +1109,11 @@ function AdminDashboardContent() {
                       </button>
                       <button
                         type="button"
-                        disabled={Boolean(navigatingCaseId)}
+                        disabled={isPendingNavigation}
                         onClick={() => handleOpenCase(app.id)}
                         className="inline-flex items-center justify-center gap-1.5 rounded-full border border-brand-charcoal/15 bg-brand-white px-4 py-2.5 text-xs font-semibold text-brand-charcoal hover:bg-brand-platinum disabled:opacity-70 transition-all cursor-pointer"
                       >
-                        {navigatingCaseId === app.id ? (
+                        {isOpeningCase(app.id) ? (
                           <>
                             <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-brand-charcoal border-t-transparent" />
                             <span>Abriendo...</span>
@@ -1098,12 +1167,24 @@ function AdminDashboardContent() {
                     className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl bg-brand-platinum/30 p-4 border border-brand-platinum"
                   >
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <p className="text-sm font-bold text-brand-charcoal">
                           {formatDisplayName(
                             app.formData?.fullName || app.clientName
                           )}
                         </p>
+                        <span className="rounded-full bg-brand-white border border-brand-charcoal/15 px-2.5 py-0.5 text-[10px] font-bold text-brand-charcoal">
+                          {app.planTier}
+                        </span>
+                        {Array.isArray(app.addOns) &&
+                          app.addOns.map((addon) => (
+                            <span
+                              key={addon}
+                              className="rounded-full bg-brand-red/10 px-2.5 py-0.5 text-[10px] font-bold text-brand-red"
+                            >
+                              + {getAddOnLabel(addon)}
+                            </span>
+                          ))}
                         <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold text-emerald-800">
                           {m.progressPercentage}% • {app.status}
                         </span>
@@ -1128,11 +1209,11 @@ function AdminDashboardContent() {
                       </button>
                       <button
                         type="button"
-                        disabled={Boolean(navigatingCaseId)}
+                        disabled={isPendingNavigation}
                         onClick={() => handleOpenCase(app.id)}
                         className="inline-flex items-center gap-1.5 rounded-full bg-brand-red px-5 py-2 text-xs font-semibold text-white hover:bg-brand-red/90 disabled:opacity-70 transition-all shadow-sm cursor-pointer"
                       >
-                        {navigatingCaseId === app.id ? (
+                        {isOpeningCase(app.id) ? (
                           <>
                             <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
                             <span>Abriendo...</span>
@@ -1215,7 +1296,9 @@ function AdminDashboardContent() {
                 <select
                   value={clientDestination}
                   onChange={(e) =>
-                    setClientDestination(e.target.value as DestinationCountry)
+                    handleDestinationChange(
+                      e.target.value as DestinationCountry
+                    )
                   }
                   className={inputBaseClass}
                 >
@@ -1230,21 +1313,64 @@ function AdminDashboardContent() {
                 </label>
                 <select
                   value={clientPlan}
-                  onChange={(e) => setClientPlan(e.target.value as PlanTier)}
+                  onChange={(e) => handlePlanChange(e.target.value as PlanTier)}
                   className={inputBaseClass}
                 >
-                  <option value="Essential">Essential ($190)</option>
-                  <option value="Priority Pro">Priority Pro ($290)</option>
-                  <option value="VIP">VIP ($450)</option>
+                  <option value="Essential">Essential</option>
+                  <option value="Priority Pro">Priority Pro</option>
+                  <option value="VIP">VIP Concierge</option>
+                  {clientDestination === "USA" && (
+                    <option value="Adelanto de Cita">
+                      Solo Adelanto de Cita
+                    </option>
+                  )}
                 </select>
               </div>
             </div>
+
+            {/* SELECTOR OPCIONAL DE ADD-ONS */}
+            {availableAddOnsForNewClient.length > 0 && (
+              <div className="rounded-2xl bg-brand-platinum/35 border border-brand-charcoal/10 p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-brand-charcoal">
+                    Add-ons Adicionales (Opcional)
+                  </span>
+                  <span className="text-[11px] text-brand-charcoal/60">
+                    Desbloquean módulos específicos en el portal del cliente
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2.5">
+                  {availableAddOnsForNewClient.map((addon) => {
+                    const isSelected = clientAddOns.includes(addon.id);
+                    return (
+                      <button
+                        key={addon.id}
+                        type="button"
+                        onClick={() => toggleClientAddOn(addon.id)}
+                        className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold border transition-all cursor-pointer ${
+                          isSelected
+                            ? "bg-brand-charcoal text-white border-brand-charcoal shadow-xs"
+                            : "bg-brand-white text-brand-charcoal/80 border-brand-charcoal/15 hover:border-brand-red"
+                        }`}
+                      >
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            isSelected ? "bg-brand-red" : "bg-brand-charcoal/25"
+                          }`}
+                        />
+                        <span>+ {addon.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="flex justify-end">
               <button
                 type="submit"
                 disabled={submitting}
-                className="inline-flex items-center gap-2 rounded-full bg-brand-red px-7 py-3 text-xs font-semibold text-brand-white shadow-md hover:bg-brand-red/90 disabled:opacity-50 transition-all"
+                className="inline-flex items-center gap-2 rounded-full bg-brand-red px-7 py-3 text-xs font-semibold text-brand-white shadow-md hover:bg-brand-red/90 disabled:opacity-50 transition-all cursor-pointer"
               >
                 <UserPlus className="h-4 w-4" />
                 <span>Dar de Alta Cliente</span>
@@ -1269,13 +1395,16 @@ function AdminDashboardContent() {
                       a.clientEmail?.toLowerCase() === c.email.toLowerCase()
                   );
                   const m = calculateApplicationMetrics(activeApp);
+                  const displayPlan = activeApp?.planTier || c.planTier;
+                  const displayAddOns = activeApp?.addOns || c.addOns || [];
+
                   return (
                     <div
                       key={c.email}
                       className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl bg-brand-platinum/30 p-4 border border-brand-platinum"
                     >
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <p className="text-xs font-bold text-brand-charcoal">
                             {formatDisplayName(c.fullName)}
                           </p>
@@ -1290,10 +1419,18 @@ function AdminDashboardContent() {
                               ? `Activo (${m.progressPercentage}%)`
                               : "Pendiente 1er Login"}
                           </span>
+                          {displayAddOns.map((addon) => (
+                            <span
+                              key={addon}
+                              className="rounded-full bg-brand-red/10 px-2 py-0.5 text-[10px] font-bold text-brand-red"
+                            >
+                              + {getAddOnLabel(addon)}
+                            </span>
+                          ))}
                         </div>
                         <p className="text-[11px] text-brand-charcoal/70">
                           {c.email} • {c.destination} • Plan{" "}
-                          <strong>{c.planTier}</strong>
+                          <strong>{displayPlan}</strong>
                           {activeApp?.assignedAdvisorName && (
                             <span>
                               {" "}
@@ -1328,11 +1465,11 @@ function AdminDashboardContent() {
                         {activeApp && (
                           <button
                             type="button"
-                            disabled={Boolean(navigatingCaseId)}
+                            disabled={isPendingNavigation}
                             onClick={() => handleOpenCase(activeApp.id)}
                             className="inline-flex items-center gap-1.5 rounded-full bg-brand-red px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand-red/90 disabled:opacity-70 transition-all cursor-pointer"
                           >
-                            {navigatingCaseId === activeApp.id ? (
+                            {isOpeningCase(activeApp.id) ? (
                               <>
                                 <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
                                 <span>Abriendo...</span>
@@ -1744,7 +1881,6 @@ function AdminDashboardContent() {
       {/* VISTA 7: BITÁCORA MAESTRA DE LOGS & AUDITORÍA SIEM (SOLO ADMINS) */}
       {activeTab === "logs" && profile?.role === "admin" && (
         <div className="space-y-6">
-          {/* Cabecera y Resumen por Categoría */}
           <div className="rounded-3xl bg-brand-charcoal text-brand-white p-6 sm:p-8 border border-white/10 shadow-lg space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/10 pb-5">
               <div className="flex items-center gap-3.5">
@@ -1771,7 +1907,6 @@ function AdminDashboardContent() {
               </button>
             </div>
 
-            {/* Sub-navegación de las 4 Categorías de Logs */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               {[
                 {
@@ -1850,7 +1985,6 @@ function AdminDashboardContent() {
             </div>
           </div>
 
-          {/* Barra de Búsqueda y Filtro de Resultado */}
           <div className="rounded-2xl bg-brand-white p-5 border border-brand-charcoal/10 shadow-2xs flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
             <div className="relative flex-1">
               <Search className="h-4 w-4 text-brand-charcoal/45 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -1886,7 +2020,6 @@ function AdminDashboardContent() {
             </div>
           </div>
 
-          {/* Tabla Estructurada de Logs con Columnas */}
           <div className="rounded-2xl bg-brand-white border border-brand-charcoal/10 shadow-2xs overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">

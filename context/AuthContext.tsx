@@ -187,9 +187,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setLoading(true);
 
       try {
-        // BLOQUEO ANTI-BYPASS POR REFRESH:
-        // Si el usuario refresca la página (F5) cuando tenía un desafío 2FA pendiente
-        // o no tiene "gvc_2fa_verified" === "true" en esta sesión, NUNCA se le concede acceso.
         const isPending2FA =
           typeof window !== "undefined" &&
           sessionStorage.getItem(PENDING_2FA_KEY) === "true";
@@ -198,8 +195,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           sessionStorage.getItem(TWO_FACTOR_VERIFIED_KEY) === "true";
 
         if (isPending2FA || !hasSessionTab2FA) {
-          // Si refrescó la página sin completar el MFA, mantenemos isTwoFactorVerified en false
-          // y cerramos la sesión incompleta para obligarlo a autenticarse con MFA
           setIsTwoFactorVerified(false);
           if (typeof window !== "undefined") {
             sessionStorage.removeItem(PENDING_2FA_KEY);
@@ -239,7 +234,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               "Titular Autorizado",
             allowedData.destination || "USA",
             allowedData.role || "client",
-            allowedData.planTier || "Priority Pro"
+            allowedData.planTier || "Priority Pro",
+            allowedData.addOns || []
           );
           existingUserSnap = await getDoc(userRef);
         }
@@ -248,7 +244,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const pData = existingUserSnap.data() as UserProfile & {
             twoFactorVerified?: boolean;
           };
-          // Verificar que además de sessionStorage, en Firestore no haya sido revocado el 2FA
           if (pData.twoFactorVerified === false) {
             sessionStorage.removeItem(TWO_FACTOR_VERIFIED_KEY);
             setIsTwoFactorVerified(false);
@@ -399,7 +394,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
 
-      // Leemos perfil y lista blanca en paralelo para no bloquear en redes móviles
       const [allowedData, initialUserSnap] = await Promise.all([
         checkAllowedEmail(cleanEmail),
         getDoc(doc(db, "users", cred.user.uid)).catch(() => null),
@@ -424,7 +418,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           allowedData.fullName || cred.user.displayName || "Titular Autorizado",
           allowedData.destination || "USA",
           allowedData.role || "client",
-          allowedData.planTier || "Priority Pro"
+          allowedData.planTier || "Priority Pro",
+          allowedData.addOns || []
         );
         userSnap = await getDoc(doc(db, "users", cred.user.uid)).catch(
           () => null
@@ -458,7 +453,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           cleanEmail
       );
 
-      // Ejecutamos las escrituras secundarias sin bloquear la apertura de la pantalla 2FA en móvil
       updateDoc(doc(db, "users", cred.user.uid), {
         twoFactorVerified: false,
         twoFactorProof: "",
@@ -546,7 +540,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             "Titular Autorizado",
           allowedData.destination || "USA",
           allowedData.role || "client",
-          allowedData.planTier || "Priority Pro"
+          allowedData.planTier || "Priority Pro",
+          allowedData.addOns || []
         );
         userSnap = await getDoc(doc(db, "users", cred.user.uid)).catch(
           () => null
@@ -610,7 +605,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-    const requestPasswordReset = async (email: string): Promise<void> => {
+  const requestPasswordReset = async (email: string): Promise<void> => {
     const cleanEmail = email.trim().toLowerCase();
 
     try {
@@ -625,7 +620,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const data = await res.json().catch(() => ({}));
 
-      // Si aún no se ha agregado FIREBASE_SERVICE_ACCOUNT_KEY en .env.local, usa el respaldo
       if (res.status === 501 || data?.fallbackToClientSdk) {
         auth.languageCode = "es";
         await sendPasswordResetEmail(auth, cleanEmail);

@@ -3,6 +3,7 @@ import { auth, db } from "./config";
 import { onAuthStateChanged, User } from "firebase/auth";
 import { doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
 import {
+  AddOnType,
   AppNotification,
   ApplicationStatus,
   AuditLogEntry,
@@ -17,6 +18,60 @@ import {
   VaultDocumentItem,
   VisaApplication,
 } from "@/types/visa";
+
+export const ADDON_CATALOG: Record<
+  AddOnType,
+  {
+    id: AddOnType;
+    label: string;
+    shortLabel: string;
+    description: string;
+    allowedDestinations: DestinationCountry[];
+  }
+> = {
+  adelanto_cita: {
+    id: "adelanto_cita",
+    label: "Adelanto de Cita Consular",
+    shortLabel: "Adelanto de Cita",
+    description:
+      "Monitoreo prioritario de cupos tempranos en Embajada EE. UU. con radar Antes vs. Después.",
+    allowedDestinations: ["USA"],
+  },
+  simulacro_1a1: {
+    id: "simulacro_1a1",
+    label: "Simulacro Consular 1-a-1",
+    shortLabel: "Simulacro 1-a-1",
+    description:
+      "Habilita la Sala Consular, guías estratégicas y agendamiento de sesión 1-a-1 por Google Meet.",
+    allowedDestinations: ["USA", "JAPAN"],
+  },
+};
+
+export function getAddOnLabel(addOn: AddOnType): string {
+  return ADDON_CATALOG[addOn]?.shortLabel || addOn;
+}
+
+export function isRescheduleOnlyPlan(planTier?: PlanTier | null): boolean {
+  return planTier === "Adelanto de Cita";
+}
+
+export function hasRescheduleFeature(
+  app?: Pick<VisaApplication, "planTier" | "addOns"> | null
+): boolean {
+  if (!app) return false;
+  return (
+    app.planTier === "Adelanto de Cita" ||
+    (Array.isArray(app.addOns) && app.addOns.includes("adelanto_cita"))
+  );
+}
+
+export function hasConsularRoomFeature(
+  app?: Pick<VisaApplication, "planTier" | "addOns"> | null
+): boolean {
+  if (!app) return true;
+  if (app.planTier !== "Adelanto de Cita") return true;
+  return Array.isArray(app.addOns) && app.addOns.includes("simulacro_1a1");
+}
 
 export function formatDisplayName(rawName?: string | null): string {
   if (!rawName) return "";
@@ -246,6 +301,7 @@ export function buildAuditLogEntry(
 export function calculateApplicationMetrics(app?: VisaApplication | null): {
   progressPercentage: number;
   currentStep: number;
+  totalSteps: number;
   autoStatus: ApplicationStatus;
   formCompletedCount: number;
   verifiedDocsCount: number;
@@ -256,6 +312,7 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
     return {
       progressPercentage: 15,
       currentStep: 1,
+      totalSteps: 4,
       autoStatus: "onboarding",
       formCompletedCount: 0,
       verifiedDocsCount: 0,
@@ -264,8 +321,64 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
     };
   }
 
-  const docs = normalizeToArray<any>(app.documents);
   const deliverables = normalizeToArray<any>(app.officialDeliverables);
+
+  // Flujo simplificado de 3 etapas para clientes de "Solo Adelanto de Cita"
+  if (app.planTier === "Adelanto de Cita") {
+    const trackingStatus = app.rescheduleTracking?.status || "validating";
+
+    if (app.status === "approved" || app.status === "rejected") {
+      return {
+        progressPercentage: 100,
+        currentStep: 3,
+        totalSteps: 3,
+        autoStatus: app.status,
+        formCompletedCount: 0,
+        verifiedDocsCount: 0,
+        uploadedDocsCount: 0,
+        requiredDocsTotal: 0,
+      };
+    }
+
+    if (trackingStatus === "rescheduled" || deliverables.length > 0) {
+      return {
+        progressPercentage: 100,
+        currentStep: 3,
+        totalSteps: 3,
+        autoStatus: "ready_for_consulate",
+        formCompletedCount: 0,
+        verifiedDocsCount: 0,
+        uploadedDocsCount: 0,
+        requiredDocsTotal: 0,
+      };
+    }
+
+    if (trackingStatus === "monitoring") {
+      return {
+        progressPercentage: 65,
+        currentStep: 2,
+        totalSteps: 3,
+        autoStatus: "legal_review",
+        formCompletedCount: 0,
+        verifiedDocsCount: 0,
+        uploadedDocsCount: 0,
+        requiredDocsTotal: 0,
+      };
+    }
+
+    return {
+      progressPercentage: 25,
+      currentStep: 1,
+      totalSteps: 3,
+      autoStatus: "onboarding",
+      formCompletedCount: 0,
+      verifiedDocsCount: 0,
+      uploadedDocsCount: 0,
+      requiredDocsTotal: 0,
+    };
+  }
+
+  const docs = normalizeToArray<any>(app.documents);
   const meetings = normalizeToArray<any>(app.meetings);
 
   const requiredDocs = docs.filter((d) =>
@@ -297,6 +410,7 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
     return {
       progressPercentage: 100,
       currentStep: 4,
+      totalSteps: 4,
       autoStatus: app.status,
       formCompletedCount: filledKeys.length,
       verifiedDocsCount: verifiedReq,
@@ -343,6 +457,7 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
   return {
     progressPercentage,
     currentStep,
+    totalSteps: 4,
     autoStatus,
     formCompletedCount: filledKeys.length,
     verifiedDocsCount: verifiedReq,
@@ -357,13 +472,18 @@ export async function initializeUserAndApplication(
   fullName: string,
   destination: DestinationCountry = "USA",
   role: UserRole = "client",
-  planTier: PlanTier = "Priority Pro"
+  planTier: PlanTier = "Priority Pro",
+  addOns: AddOnType[] = []
 ): Promise<void> {
   const userRef = doc(db, "users", uid);
   const appRef = doc(db, "applications", uid);
 
   const now = new Date().toISOString();
   const cleanName = formatDisplayName(fullName) || "Titular Autorizado";
+  const cleanAddOns = Array.isArray(addOns) ? addOns : [];
+  const isRescheduleOnly = planTier === "Adelanto de Cita";
+  const includesReschedule =
+    isRescheduleOnly || cleanAddOns.includes("adelanto_cita");
 
   const userSnap = await getDoc(userRef);
   if (!userSnap.exists()) {
@@ -374,6 +494,7 @@ export async function initializeUserAndApplication(
       role,
       destination,
       planTier,
+      addOns: cleanAddOns,
       createdAt: now,
       updatedAt: now,
     };
@@ -382,9 +503,14 @@ export async function initializeUserAndApplication(
 
   const appSnap = await getDoc(appRef);
   if (!appSnap.exists()) {
+    const addOnSummary =
+      cleanAddOns.length > 0
+        ? ` + Add-ons: ${cleanAddOns.map(getAddOnLabel).join(", ")}`
+        : "";
+
     const initialAudit = buildAuditLogEntry(
       "Provisionamiento de Expediente",
-      `Expediente inicializado para jurisdicción ${destination} (${planTier}).`,
+      `Expediente inicializado para jurisdicción ${destination} (${planTier}${addOnSummary}).`,
       cleanName,
       role
     );
@@ -392,10 +518,14 @@ export async function initializeUserAndApplication(
     const welcomeNotif: AppNotification = {
       id: `notif_welcome_${Date.now()}`,
       recipientId: uid,
-      title: "Expediente Consular Activado",
-      message: `Bienvenido a Global Visa Consulting. Tu portal seguro para ${
-        destination === "JAPAN" ? "Japón" : "Estados Unidos"
-      } está listo.`,
+      title: isRescheduleOnly
+        ? "Monitoreo de Adelanto de Cita Activado"
+        : "Expediente Consular Activado",
+      message: isRescheduleOnly
+        ? "Bienvenido a Global Visa Consulting. Tu radar de monitoreo para adelanto de cita en EE. UU. ya está activo."
+        : `Bienvenido a Global Visa Consulting. Tu portal seguro para ${
+            destination === "JAPAN" ? "Japón" : "Estados Unidos"
+          } está listo.`,
       link: "/dashboard",
       read: false,
       createdAt: now,
@@ -407,19 +537,31 @@ export async function initializeUserAndApplication(
       clientName: cleanName,
       clientEmail: email.toLowerCase(),
       destination,
-      visaType:
-        destination === "JAPAN"
-          ? "Visa Turismo / Estancia Corta — Japón"
-          : "Visa B1/B2 Turismo y Negocios — EE. UU.",
+      visaType: isRescheduleOnly
+        ? "Adelanto de Cita Consular — EE. UU. (B1/B2)"
+        : destination === "JAPAN"
+        ? "Visa Turismo / Estancia Corta — Japón"
+        : "Visa B1/B2 Turismo y Negocios — EE. UU.",
       planTier,
+      addOns: cleanAddOns,
+      ...(includesReschedule
+        ? {
+            rescheduleTracking: {
+              status: "validating",
+              updatedAt: now,
+            },
+          }
+        : {}),
       status: "onboarding",
       currentStep: 1,
-      progressPercentage: 15,
+      progressPercentage: isRescheduleOnly ? 25 : 15,
       consularAttempt: 1,
       formData: {
         fullName: cleanName,
       },
-      documents: getDefaultDocumentsByDestination(destination),
+      documents: isRescheduleOnly
+        ? []
+        : getDefaultDocumentsByDestination(destination),
       officialDeliverables: [],
       meetings: [],
       auditLogs: [initialAudit],
@@ -507,11 +649,6 @@ export async function recordSystemLog(params: {
   } catch {}
 }
 
-/**
- * Espera de forma segura al usuario activo en Firebase Auth si está hidratándose
- * después de signIn, garantizando que el header Authorization: Bearer <idToken>
- * siempre viaje en las peticiones a /api/notifications/email.
- */
 async function resolveAuthenticatedUser(timeoutMs = 2500): Promise<User | null> {
   if (auth.currentUser) return auth.currentUser;
 

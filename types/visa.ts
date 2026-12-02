@@ -2,7 +2,25 @@
 
 export type DestinationCountry = "USA" | "JAPAN";
 
-export type PlanTier = "Essential" | "Priority Pro" | "VIP";
+export type PlanTier =
+  | "Essential"
+  | "Priority Pro"
+  | "VIP"
+  | "Adelanto de Cita";
+
+export type AddOnType = "adelanto_cita" | "simulacro_1a1";
+
+export type RescheduleStatus = "validating" | "monitoring" | "rescheduled";
+
+export interface RescheduleTracking {
+  status: RescheduleStatus;
+  originalDate?: string;
+  targetWindow?: string;
+  newConfirmedDate?: string;
+  monthsSaved?: string;
+  clientAvailabilityNotes?: string;
+  updatedAt?: string;
+}
 
 export type UserRole = "client" | "advisor" | "admin";
 
@@ -24,6 +42,7 @@ export interface PreApprovedUser {
   role: UserRole;
   destination: DestinationCountry;
   planTier: PlanTier;
+  addOns?: AddOnType[];
   createdBy?: string;
   createdAt: string;
 }
@@ -38,6 +57,7 @@ export interface UserProfile {
   role: UserRole;
   destination?: DestinationCountry;
   planTier?: PlanTier;
+  addOns?: AddOnType[];
   bookingUrl?: string;
   createdAt: string;
   updatedAt?: string;
@@ -142,6 +162,8 @@ export interface VisaApplication {
   destination: DestinationCountry;
   visaType: string;
   planTier: PlanTier;
+  addOns?: AddOnType[];
+  rescheduleTracking?: RescheduleTracking;
   status: ApplicationStatus;
   currentStep: number;
   progressPercentage: number;

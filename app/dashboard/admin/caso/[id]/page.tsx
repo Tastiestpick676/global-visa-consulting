@@ -23,20 +23,27 @@ import {
   deleteObject,
 } from "firebase/storage";
 import {
+  AddOnType,
   ApplicationStatus,
   OfficialDeliverableItem,
+  PlanTier,
+  RescheduleStatus,
   ScheduledMeetingItem,
   UserProfile,
   VaultDocumentItem,
   VisaApplication,
 } from "@/types/visa";
 import {
+  ADDON_CATALOG,
   buildAuditLogEntry,
   calculateApplicationMetrics,
   downloadMeetingIcs,
   formatDisplayName,
+  getAddOnLabel,
   getDefaultDocumentsByDestination,
   getGoogleCalendarUrl,
+  hasRescheduleFeature,
+  isRescheduleOnlyPlan,
   recordSystemLog,
   sendInternalNotification,
   sendTransactionalEmail,
@@ -56,6 +63,7 @@ import {
   FolderLock,
   FileText,
   Calendar,
+  CalendarClock,
   CalendarPlus,
   AlertCircle,
   UserCheck,
@@ -66,6 +74,8 @@ import {
   Download,
   FileCheck2,
   PlusCircle,
+  SlidersHorizontal,
+  Save,
 } from "lucide-react";
 
 const inputClass =
@@ -101,14 +111,33 @@ function AdminCaseWorkspaceContent() {
   const [previewDeliverable, setPreviewDeliverable] =
     useState<OfficialDeliverableItem | null>(null);
 
+  // Gestión de Plan & Add-ons con Doble Confirmación (Solo Admin)
+  const [draftPlan, setDraftPlan] = useState<PlanTier>("Priority Pro");
+  const [draftAddOns, setDraftAddOns] = useState<AddOnType[]>([]);
+  const [confirmingServiceChange, setConfirmingServiceChange] = useState(false);
+  const [savingServiceChange, setSavingServiceChange] = useState(false);
+
+  // Control de Monitoreo de Adelanto de Cita
+  const [rescheduleStatus, setRescheduleStatus] =
+    useState<RescheduleStatus>("validating");
+  const [originalDate, setOriginalDate] = useState("");
+  const [targetWindow, setTargetWindow] = useState("");
+  const [newConfirmedDate, setNewConfirmedDate] = useState("");
+  const [monthsSaved, setMonthsSaved] = useState("");
+  const [savingReschedule, setSavingReschedule] = useState(false);
+
   const [docFeedbackMap, setDocFeedbackMap] = useState<Record<string, string>>(
     {}
   );
   const [reviewingDocId, setReviewingDocId] = useState<string | null>(null);
-  const [reviewActionType, setReviewActionType] = useState<"verified" | "rejected" | null>(null);
+  const [reviewActionType, setReviewActionType] = useState<
+    "verified" | "rejected" | null
+  >(null);
 
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
-  const [confirmingDeleteDocId, setConfirmingDeleteDocId] = useState<string | null>(null);
+  const [confirmingDeleteDocId, setConfirmingDeleteDocId] = useState<
+    string | null
+  >(null);
 
   const [delivLabel, setDelivLabel] = useState("");
   const [delivFile, setDelivFile] = useState<File | null>(null);
@@ -125,6 +154,7 @@ function AdminCaseWorkspaceContent() {
   const [errorMsg, setErrorMsg] = useState("");
 
   const isStaff = profile?.role === "admin" || profile?.role === "advisor";
+  const isAdmin = profile?.role === "admin";
 
   const fetchCaseDetails = async () => {
     if (!caseId) return;
@@ -132,7 +162,17 @@ function AdminCaseWorkspaceContent() {
     try {
       const snap = await getDoc(doc(db, "applications", caseId));
       if (snap.exists()) {
-        setAppData(snap.data() as VisaApplication);
+        const data = snap.data() as VisaApplication;
+        setAppData(data);
+        setDraftPlan(data.planTier || "Priority Pro");
+        setDraftAddOns(Array.isArray(data.addOns) ? data.addOns : []);
+        setConfirmingServiceChange(false);
+
+        setRescheduleStatus(data.rescheduleTracking?.status || "validating");
+        setOriginalDate(data.rescheduleTracking?.originalDate || "");
+        setTargetWindow(data.rescheduleTracking?.targetWindow || "");
+        setNewConfirmedDate(data.rescheduleTracking?.newConfirmedDate || "");
+        setMonthsSaved(data.rescheduleTracking?.monthsSaved || "");
       }
 
       const usersSnap = await getDocs(collection(db, "users"));
@@ -167,6 +207,284 @@ function AdminCaseWorkspaceContent() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
+
+  const currentAddOns = Array.isArray(appData?.addOns) ? appData.addOns : [];
+  const hasPendingServiceChanges = Boolean(
+    appData &&
+      (draftPlan !== appData.planTier ||
+        draftAddOns.length !== currentAddOns.length ||
+        draftAddOns.some((a) => !currentAddOns.includes(a)))
+  );
+
+  const handleDraftPlanChange = (nextPlan: PlanTier) => {
+    setDraftPlan(nextPlan);
+    setConfirmingServiceChange(false);
+    if (nextPlan === "Adelanto de Cita") {
+      setDraftAddOns((prev) => prev.filter((a) => a !== "adelanto_cita"));
+    }
+  };
+
+  const handleToggleDraftAddOn = (addon: AddOnType) => {
+    setConfirmingServiceChange(false);
+    setDraftAddOns((prev) =>
+      prev.includes(addon) ? prev.filter((a) => a !== addon) : [...prev, addon]
+    );
+  };
+
+  const handleConfirmServiceChanges = async () => {
+    if (!appData || !profile || !isAdmin || !hasPendingServiceChanges) return;
+
+    setSavingServiceChange(true);
+    setFeedback("");
+    setErrorMsg("");
+
+    try {
+      const now = new Date().toISOString();
+      const cleanActor = formatDisplayName(profile.fullName);
+      const clientName = formatDisplayName(
+        appData.formData?.fullName || appData.clientName || "Cliente"
+      );
+
+      const nextIsRescheduleOnly = draftPlan === "Adelanto de Cita";
+      const nextHasReschedule =
+        nextIsRescheduleOnly || draftAddOns.includes("adelanto_cita");
+
+      // Conserva documentos existentes; si sube de Solo Adelanto a plan completo y no tenía docs, los inicializa
+      const existingDocs = Array.isArray(appData.documents)
+        ? appData.documents
+        : [];
+      const nextDocuments =
+        !nextIsRescheduleOnly && existingDocs.length === 0
+          ? getDefaultDocumentsByDestination(appData.destination)
+          : existingDocs;
+
+      const nextVisaType = nextIsRescheduleOnly
+        ? "Adelanto de Cita Consular — EE. UU. (B1/B2)"
+        : appData.destination === "JAPAN"
+        ? "Visa Turismo / Estancia Corta — Japón"
+        : "Visa B1/B2 Turismo y Negocios — EE. UU.";
+
+      const nextTracking = nextHasReschedule
+        ? appData.rescheduleTracking || {
+            status: "validating" as RescheduleStatus,
+            updatedAt: now,
+          }
+        : appData.rescheduleTracking;
+
+      const updatedPreview: VisaApplication = {
+        ...appData,
+        planTier: draftPlan,
+        addOns: draftAddOns,
+        documents: nextDocuments,
+        ...(nextTracking ? { rescheduleTracking: nextTracking } : {}),
+      };
+
+      const nextMetrics = calculateApplicationMetrics(updatedPreview);
+
+      const addOnsBefore =
+        currentAddOns.length > 0
+          ? currentAddOns.map(getAddOnLabel).join(", ")
+          : "Ninguno";
+      const addOnsAfter =
+        draftAddOns.length > 0
+          ? draftAddOns.map(getAddOnLabel).join(", ")
+          : "Ninguno";
+
+      const changeSummary = `Plan: ${appData.planTier} → ${draftPlan} | Add-ons: [${addOnsBefore}] → [${addOnsAfter}].`;
+
+      const audit = buildAuditLogEntry(
+        "Actualización de Plan y Add-ons (Doble Confirmación)",
+        changeSummary,
+        cleanActor,
+        profile.role
+      );
+
+      await updateDoc(doc(db, "applications", appData.id), {
+        planTier: draftPlan,
+        addOns: draftAddOns,
+        visaType: nextVisaType,
+        documents: nextDocuments,
+        ...(nextTracking ? { rescheduleTracking: nextTracking } : {}),
+        progressPercentage: nextMetrics.progressPercentage,
+        currentStep: nextMetrics.currentStep,
+        status: nextMetrics.autoStatus,
+        auditLogs: [audit, ...(appData.auditLogs || [])],
+        updatedAt: now,
+      });
+
+      await updateDoc(doc(db, "users", appData.userId || appData.id), {
+        planTier: draftPlan,
+        addOns: draftAddOns,
+        updatedAt: now,
+      }).catch(() => {});
+
+      if (appData.clientEmail) {
+        await updateDoc(
+          doc(db, "allowed_emails", appData.clientEmail.toLowerCase()),
+          {
+            planTier: draftPlan,
+            addOns: draftAddOns,
+          }
+        ).catch(() => {});
+      }
+
+      await recordSystemLog({
+        category: "IAM_GOVERNANCE",
+        eventType: "Cambio de Plan / Add-ons (Doble Confirmación Admin)",
+        outcome: "SUCCESS",
+        actorEmail: profile.email,
+        actorName: cleanActor,
+        actorRole: profile.role,
+        targetResource: `${clientName} (${appData.destination})`,
+        details: changeSummary,
+      });
+
+      await sendInternalNotification(
+        appData.id,
+        `Servicios Actualizados: ${draftPlan}`,
+        draftAddOns.length > 0
+          ? `Tu plan ahora es ${draftPlan} con Add-ons activos: ${addOnsAfter}. Ya puedes ver los módulos habilitados en tu portal.`
+          : `Tu plan ha sido actualizado a ${draftPlan}. Ya puedes consultar los cambios en tu portal.`,
+        "/dashboard"
+      );
+
+      if (appData.clientEmail) {
+        await sendTransactionalEmail({
+          to: appData.clientEmail,
+          subject: `Actualización de tu Plan en Global Visa Consulting (${draftPlan})`,
+          clientName,
+          title: `Servicios Actualizados: ${draftPlan}`,
+          message: `Nuestro equipo ha actualizado tu expediente al plan "${draftPlan}"${
+            draftAddOns.length > 0
+              ? ` con los siguientes Add-ons activos: ${addOnsAfter}`
+              : ""
+          }. Ingresa a tu portal para acceder a los nuevos módulos habilitados.`,
+          ctaLabel: "Ir a mi Portal",
+          ctaUrl: "/dashboard",
+          actorEmail: profile.email,
+          actorName: cleanActor,
+          actorRole: profile.role,
+        });
+      }
+
+      setConfirmingServiceChange(false);
+      setFeedback(
+        "Plan y Add-ons actualizados, auditados en el SIEM y notificados al cliente."
+      );
+      await fetchCaseDetails();
+    } catch {
+      setErrorMsg("No se pudieron aplicar los cambios de plan y Add-ons.");
+    } finally {
+      setSavingServiceChange(false);
+    }
+  };
+
+  const handleSaveRescheduleTracking = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appData || !profile) return;
+
+    setSavingReschedule(true);
+    setFeedback("");
+    setErrorMsg("");
+
+    try {
+      const now = new Date().toISOString();
+      const cleanActor = formatDisplayName(profile.fullName);
+      const clientName = formatDisplayName(
+        appData.formData?.fullName || appData.clientName || "Cliente"
+      );
+
+      const previousStatus = appData.rescheduleTracking?.status || "validating";
+      const nextTracking = {
+        ...(appData.rescheduleTracking || {}),
+        status: rescheduleStatus,
+        originalDate: originalDate.trim(),
+        targetWindow: targetWindow.trim(),
+        newConfirmedDate: newConfirmedDate.trim(),
+        monthsSaved: monthsSaved.trim(),
+        updatedAt: now,
+      };
+
+      const nextMetrics = calculateApplicationMetrics({
+        ...appData,
+        rescheduleTracking: nextTracking,
+      });
+
+      const statusLabels: Record<RescheduleStatus, string> = {
+        validating: "Validación de Acceso",
+        monitoring: "Monitoreo Activo",
+        rescheduled: "Cita Reprogramada",
+      };
+
+      const audit = buildAuditLogEntry(
+        `Actualización Radar de Cita (${statusLabels[rescheduleStatus]})`,
+        `Original: ${originalDate.trim() || "N/A"} | Nueva: ${
+          newConfirmedDate.trim() || "En búsqueda"
+        }${monthsSaved.trim() ? ` (${monthsSaved.trim()})` : ""}.`,
+        cleanActor,
+        profile.role
+      );
+
+      await updateDoc(doc(db, "applications", appData.id), {
+        rescheduleTracking: nextTracking,
+        progressPercentage: nextMetrics.progressPercentage,
+        currentStep: nextMetrics.currentStep,
+        status: nextMetrics.autoStatus,
+        auditLogs: [audit, ...(appData.auditLogs || [])],
+        updatedAt: now,
+      });
+
+      await recordSystemLog({
+        category: "CASE_TRACEABILITY",
+        eventType: `Radar de Adelanto de Cita (${statusLabels[rescheduleStatus]})`,
+        outcome: "SUCCESS",
+        actorEmail: profile.email,
+        actorName: cleanActor,
+        actorRole: profile.role,
+        targetResource: `${clientName} (${appData.destination})`,
+        details: `Estado: ${statusLabels[rescheduleStatus]} • Original: ${
+          originalDate.trim() || "---"
+        } • Nueva: ${newConfirmedDate.trim() || "---"}.`,
+      });
+
+      if (rescheduleStatus === "rescheduled" && previousStatus !== "rescheduled") {
+        await sendInternalNotification(
+          appData.id,
+          "¡Nueva Cita Consular Asegurada!",
+          `Hemos adelantado tu cita para: ${
+            newConfirmedDate.trim() || "nueva fecha confirmada"
+          }. Ingresa a tu portal para ver el detalle.`,
+          "/dashboard"
+        );
+
+        if (appData.clientEmail) {
+          await sendTransactionalEmail({
+            to: appData.clientEmail,
+            subject: "¡Tu Cita Consular ha sido Adelantada!",
+            clientName,
+            title: "¡Nueva Cita Consular Asegurada!",
+            message: `Excelentes noticias: hemos reprogramado tu cita consular para "${
+              newConfirmedDate.trim() || "la nueva fecha confirmada"
+            }"${
+              monthsSaved.trim() ? ` (${monthsSaved.trim()})` : ""
+            }. Ingresa a tu portal para revisar tu radar y descargar tu comprobante oficial.`,
+            ctaLabel: "Ver mi Nueva Cita en el Portal",
+            ctaUrl: "/dashboard",
+            actorEmail: profile.email,
+            actorName: cleanActor,
+            actorRole: profile.role,
+          });
+        }
+      }
+
+      setFeedback("Radar de Adelanto de Cita actualizado correctamente.");
+      await fetchCaseDetails();
+    } catch {
+      setErrorMsg("No se pudo actualizar el monitoreo de cita.");
+    } finally {
+      setSavingReschedule(false);
+    }
+  };
 
   const handleToggleRevealPii = async () => {
     if (!appData || !profile) return;
@@ -627,8 +945,8 @@ function AdminCaseWorkspaceContent() {
       await sendInternalNotification(
         appData.id,
         `Nuevo Entregable Oficial: ${newDeliv.label}`,
-        `Tu especialista ha emitido "${newDeliv.label}". Ya puedes descargarlo desde tu Perfil.`,
-        "/dashboard/perfil"
+        `Tu especialista ha emitido "${newDeliv.label}". Ya puedes descargarlo desde tu portal.`,
+        "/dashboard"
       );
 
       if (appData.clientEmail) {
@@ -639,7 +957,7 @@ function AdminCaseWorkspaceContent() {
           title: `Entregable Listo: ${newDeliv.label}`,
           message: `Tu especialista legal (${cleanActor}) ha emitido tu documento oficial "${newDeliv.label}" (${newDeliv.fileName}). Ya se encuentra disponible para descarga en tu portal privado.`,
           ctaLabel: "Descargar mi Entregable Oficial",
-          ctaUrl: "/dashboard/perfil",
+          ctaUrl: "/dashboard",
           actorEmail: profile.email,
           actorName: cleanActor,
           actorRole: profile.role,
@@ -899,7 +1217,22 @@ function AdminCaseWorkspaceContent() {
   const isCaseConcluded =
     appData.status === "approved" || appData.status === "rejected";
 
-  const scheduledMeetings = Array.isArray(appData.meetings) ? appData.meetings : [];
+  const scheduledMeetings = Array.isArray(appData.meetings)
+    ? appData.meetings
+    : [];
+
+  const isRescheduleOnly = isRescheduleOnlyPlan(appData.planTier);
+  const showRescheduleControl = hasRescheduleFeature(appData);
+
+  const availableAddOnsForCase = (
+    Object.values(ADDON_CATALOG) as (typeof ADDON_CATALOG)[AddOnType][]
+  ).filter((item) => {
+    if (!item.allowedDestinations.includes(appData.destination)) return false;
+    if (draftPlan === "Adelanto de Cita" && item.id === "adelanto_cita") {
+      return false;
+    }
+    return true;
+  });
 
   return (
     <div className="space-y-8 font-sans">
@@ -927,6 +1260,14 @@ function AdminCaseWorkspaceContent() {
               <span className="rounded-full bg-white/10 px-3 py-0.5 font-mono text-[10px] font-bold uppercase">
                 Plan {appData.planTier}
               </span>
+              {currentAddOns.map((addon) => (
+                <span
+                  key={addon}
+                  className="rounded-full bg-emerald-500/20 border border-emerald-400/30 px-3 py-0.5 font-mono text-[10px] font-bold uppercase text-emerald-300"
+                >
+                  + {getAddOnLabel(addon)}
+                </span>
+              ))}
             </div>
             <p className="text-xs text-white/70 flex items-center gap-2">
               <Mail className="h-3.5 w-3.5 text-brand-red" />
@@ -978,44 +1319,47 @@ function AdminCaseWorkspaceContent() {
           </div>
         </div>
 
-        {/* CONTROL DE ENMASCARAMIENTO PII */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl bg-white/5 border border-white/10 p-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-red/20 text-brand-red">
-              <Lock className="h-5 w-5" />
+        {/* CONTROL DE ENMASCARAMIENTO PII (SOLO PARA TRÁMITES COMPLETOS) */}
+        {!isRescheduleOnly && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl bg-white/5 border border-white/10 p-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-red/20 text-brand-red">
+                <Lock className="h-5 w-5" />
+              </div>
+              <div>
+                <p className="text-xs font-bold text-white">
+                  Aislamiento Criptográfico y Bóveda Segura de Datos PII
+                </p>
+                <p className="text-[11px] text-white/65">
+                  Cédula, Pasaporte e Ingresos están protegidos bajo estricto
+                  control de acceso y bitácora en el SIEM.
+                </p>
+              </div>
             </div>
-            <div>
-              <p className="text-xs font-bold text-white">
-                Aislamiento Criptográfico y Bóveda Segura de Datos PII
-              </p>
-              <p className="text-[11px] text-white/65">
-                Cédula, Pasaporte e Ingresos están protegidos bajo estricto control de acceso y bitácora en el SIEM.
-              </p>
-            </div>
-          </div>
 
-          <button
-            type="button"
-            onClick={handleToggleRevealPii}
-            className={`inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-bold transition-all shrink-0 cursor-pointer ${
-              piiRevealed
-                ? "bg-amber-500 text-brand-charcoal"
-                : "bg-white/10 hover:bg-brand-red text-white border border-white/15"
-            }`}
-          >
-            {piiRevealed ? (
-              <>
-                <EyeOff className="h-4 w-4" />
-                <span>Ocultar Datos PII</span>
-              </>
-            ) : (
-              <>
-                <Eye className="h-4 w-4" />
-                <span>Revelar Datos Sensibles</span>
-              </>
-            )}
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={handleToggleRevealPii}
+              className={`inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-bold transition-all shrink-0 cursor-pointer ${
+                piiRevealed
+                  ? "bg-amber-500 text-brand-charcoal"
+                  : "bg-white/10 hover:bg-brand-red text-white border border-white/15"
+              }`}
+            >
+              {piiRevealed ? (
+                <>
+                  <EyeOff className="h-4 w-4" />
+                  <span>Ocultar Datos PII</span>
+                </>
+              ) : (
+                <>
+                  <Eye className="h-4 w-4" />
+                  <span>Revelar Datos Sensibles</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
       {feedback && (
@@ -1052,357 +1396,653 @@ function AdminCaseWorkspaceContent() {
         </div>
       )}
 
-      {/* RESPUESTAS DEL FORMULARIO INTELIGENTE */}
-      <section className="rounded-3xl bg-brand-white border border-brand-charcoal/10 p-6 sm:p-8 shadow-2xs space-y-5">
-        <div className="flex items-center justify-between border-b border-brand-platinum pb-4">
-          <div className="flex items-center gap-2.5">
-            <FileText className="h-5 w-5 text-brand-red" />
-            <h3 className="font-display text-lg font-bold text-brand-charcoal">
-              Respuestas del Formulario Inteligente (
-              {appData.destination === "JAPAN" ? "Japón MOFA" : "DS-160"})
-            </h3>
-          </div>
-          <span className="font-mono text-[11px] font-bold text-brand-charcoal/65">
-            {piiRevealed ? "🔓 BÓVEDA PII DESBLOQUEADA" : "🔒 BÓVEDA PII SELLADA"}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
-          <div className="rounded-2xl bg-brand-platinum/40 p-4 border border-brand-charcoal/10">
-            <span className="text-[10px] font-mono font-bold uppercase text-brand-red block">
-              CÉDULA / DNI (PII)
-            </span>
-            <p className="font-mono text-sm font-bold text-brand-charcoal mt-1">
-              {piiRevealed
-                ? unmaskedVaultPii?.nationalId || fd.nationalId || "Pendiente"
-                : maskSensitiveValue(fd.nationalId)}
-            </p>
-          </div>
-
-          <div className="rounded-2xl bg-brand-platinum/40 p-4 border border-brand-charcoal/10">
-            <span className="text-[10px] font-mono font-bold uppercase text-brand-red block">
-              PASAPORTE (PII)
-            </span>
-            <p className="font-mono text-sm font-bold text-brand-charcoal mt-1">
-              {piiRevealed
-                ? unmaskedVaultPii?.passportNumber ||
-                  fd.passportNumber ||
-                  "Pendiente"
-                : maskSensitiveValue(fd.passportNumber)}
-            </p>
-          </div>
-
-          <div className="rounded-2xl bg-brand-platinum/40 p-4 border border-brand-charcoal/10">
-            <span className="text-[10px] font-mono font-bold uppercase text-brand-red block">
-              INGRESOS MENSUALES (PII)
-            </span>
-            <p className="font-mono text-sm font-bold text-brand-charcoal mt-1">
-              {piiRevealed
-                ? unmaskedVaultPii?.monthlyIncomeCop ||
-                  fd.monthlyIncomeCop ||
-                  "Pendiente"
-                : maskSensitiveValue(fd.monthlyIncomeCop)}
-            </p>
-          </div>
-
-          <div className="rounded-2xl bg-brand-platinum/40 p-4 border border-brand-charcoal/10">
-            <span className="text-[10px] font-mono font-bold uppercase text-brand-red block">
-              TELÉFONO MÓVIL (PII)
-            </span>
-            <p className="font-mono text-sm font-bold text-brand-charcoal mt-1">
-              {piiRevealed
-                ? unmaskedVaultPii?.mobilePhone ||
-                  fd.mobilePhone ||
-                  "Pendiente"
-                : maskSensitiveValue(fd.mobilePhone)}
-            </p>
-          </div>
-
-          <div className="rounded-2xl bg-brand-platinum/30 p-4 border border-brand-platinum">
-            <span className="text-[10px] font-bold uppercase text-brand-charcoal/60 block">
-              Fecha Llegada & Duración
-            </span>
-            <p className="font-bold text-brand-charcoal mt-1">
-              {fd.intendedArrivalDate || "---"} (
-              {fd.intendedStayDuration || "---"})
-            </p>
-          </div>
-
-          <div className="rounded-2xl bg-brand-platinum/30 p-4 border border-brand-platinum">
-            <span className="text-[10px] font-bold uppercase text-brand-charcoal/60 block">
-              Ciudades Destino
-            </span>
-            <p className="font-bold text-brand-charcoal mt-1">
-              {fd.destinationCities || "Pendiente"}
-            </p>
-          </div>
-
-          <div className="rounded-2xl bg-brand-platinum/30 p-4 border border-brand-platinum">
-            <span className="text-[10px] font-bold uppercase text-brand-charcoal/60 block">
-              Empresa y Cargo
-            </span>
-            <p className="font-bold text-brand-charcoal mt-1">
-              {fd.employerOrBusinessName || "---"} • {fd.jobTitle || "---"}
-            </p>
-          </div>
-
-          <div className="rounded-2xl bg-brand-platinum/30 p-4 border border-brand-platinum">
-            <span className="text-[10px] font-bold uppercase text-brand-charcoal/60 block">
-              Rechazos Previos / Viajes
-            </span>
-            <p className="font-bold text-brand-charcoal mt-1">
-              Rechazos: {fd.previousVisaRefusal || "No"} •{" "}
-              {fd.internationalTravelHistory || "Sin viajes"}
-            </p>
-          </div>
-        </div>
-      </section>
-
-      {/* BÓVEDA DOCUMENTAL DEL EXPEDIENTE (CON REGLAS DE BLOQUEO, FEEDBACK Y DOBLE CONFIRMACIÓN) */}
-      <section className="rounded-3xl bg-brand-white border border-brand-charcoal/10 p-6 sm:p-8 shadow-2xs space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-brand-platinum pb-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-charcoal text-white">
-              <FolderLock className="h-5 w-5" />
+      {/* GESTIÓN DE PLAN & ADD-ONS CON DOBLE CONFIRMACIÓN (SOLO ADMIN) */}
+      {isAdmin && (
+        <section className="rounded-3xl bg-brand-white border border-brand-charcoal/10 p-6 sm:p-8 shadow-2xs space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-brand-platinum pb-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-charcoal text-white">
+                <SlidersHorizontal className="h-5 w-5 text-brand-red" />
+              </div>
+              <div>
+                <h3 className="font-display text-lg font-bold text-brand-charcoal">
+                  Gestión de Plan & Add-ons (Doble Confirmación)
+                </h3>
+                <p className="text-xs text-brand-charcoal/70">
+                  Actualiza el plan o activa módulos adicionales sin perder el
+                  progreso ni los archivos cargados del cliente.
+                </p>
+              </div>
             </div>
-            <div>
+            <span className="rounded-full bg-brand-platinum px-3 py-1 font-mono text-[10px] font-bold uppercase text-brand-charcoal self-start sm:self-auto">
+              Auditoría SIEM Activa
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className="lg:col-span-5 space-y-1.5">
+              <label className="block text-xs font-semibold text-brand-charcoal">
+                Plan Base del Expediente
+              </label>
+              <select
+                value={draftPlan}
+                onChange={(e) =>
+                  handleDraftPlanChange(e.target.value as PlanTier)
+                }
+                className={inputClass}
+              >
+                <option value="Essential">Essential</option>
+                <option value="Priority Pro">Priority Pro</option>
+                <option value="VIP">VIP Concierge</option>
+                {appData.destination === "USA" && (
+                  <option value="Adelanto de Cita">
+                    Solo Adelanto de Cita
+                  </option>
+                )}
+              </select>
+            </div>
+
+            <div className="lg:col-span-7 space-y-1.5">
+              <span className="block text-xs font-semibold text-brand-charcoal">
+                Add-ons Habilitados
+              </span>
+              <div className="flex flex-wrap gap-2.5 pt-0.5">
+                {availableAddOnsForCase.map((addon) => {
+                  const isActive = draftAddOns.includes(addon.id);
+                  return (
+                    <button
+                      key={addon.id}
+                      type="button"
+                      onClick={() => handleToggleDraftAddOn(addon.id)}
+                      className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold border transition-all cursor-pointer ${
+                        isActive
+                          ? "bg-brand-charcoal text-white border-brand-charcoal shadow-xs"
+                          : "bg-brand-platinum/40 text-brand-charcoal/80 border-brand-charcoal/15 hover:border-brand-red"
+                      }`}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          isActive ? "bg-brand-red" : "bg-brand-charcoal/25"
+                        }`}
+                      />
+                      <span>+ {addon.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {hasPendingServiceChanges && (
+            <div className="rounded-2xl bg-amber-500/10 border border-amber-500/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-0.5">
+                <p className="text-xs font-bold text-amber-950">
+                  {confirmingServiceChange
+                    ? `¿Confirmar cambio definitivo a "${draftPlan}"${
+                        draftAddOns.length > 0
+                          ? ` + ${draftAddOns.map(getAddOnLabel).join(", ")}`
+                          : ""
+                      }?`
+                    : "Tienes cambios pendientes en el plan o Add-ons de este cliente."}
+                </p>
+                <p className="text-[11px] text-amber-900/80">
+                  {confirmingServiceChange
+                    ? "Esta acción actualizará el portal del cliente en tiempo real, enviará una notificación y quedará registrada en el SIEM."
+                    : "Haz clic en el botón para iniciar la doble confirmación."}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {!confirmingServiceChange ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraftPlan(appData.planTier);
+                        setDraftAddOns(currentAddOns);
+                      }}
+                      className="rounded-full border border-brand-charcoal/20 bg-white px-4 py-2 text-xs font-bold text-brand-charcoal hover:bg-brand-platinum transition-all cursor-pointer"
+                    >
+                      Descartar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingServiceChange(true)}
+                      className="rounded-full bg-brand-charcoal hover:bg-brand-red px-5 py-2 text-xs font-bold text-white transition-all cursor-pointer"
+                    >
+                      Aplicar Cambios
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={savingServiceChange}
+                      onClick={() => setConfirmingServiceChange(false)}
+                      className="rounded-full border border-brand-charcoal/20 bg-white px-4 py-2 text-xs font-bold text-brand-charcoal hover:bg-brand-platinum transition-all cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingServiceChange}
+                      onClick={handleConfirmServiceChanges}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-brand-red hover:bg-brand-red/90 px-5 py-2 text-xs font-bold text-white shadow-md disabled:opacity-60 transition-all cursor-pointer"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>
+                        {savingServiceChange
+                          ? "Aplicando..."
+                          : "Sí, Confirmar y Notificar"}
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* PANEL DE CONTROL DE ADELANTO DE CITA (VISIBLE SI TIENE PLAN O ADD-ON DE ADELANTO) */}
+      {showRescheduleControl && (
+        <section className="rounded-3xl bg-brand-white border-2 border-brand-red/25 p-6 sm:p-8 shadow-2xs space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-brand-platinum pb-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-red text-white">
+                <CalendarClock className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="font-display text-lg font-bold text-brand-charcoal">
+                  Panel de Control — Monitoreo de Adelanto de Cita
+                </h3>
+                <p className="text-xs text-brand-charcoal/70">
+                  Controla el radar de 3 etapas y la tarjeta &ldquo;Antes vs.
+                  Después&rdquo; que ve el cliente en tiempo real.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {appData.rescheduleTracking?.clientAvailabilityNotes && (
+            <div className="rounded-2xl bg-brand-charcoal text-white p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-brand-red block">
+                  DISPONIBILIDAD REPORTADA POR EL CLIENTE
+                </span>
+                <p className="text-xs text-white/90">
+                  &ldquo;{appData.rescheduleTracking.clientAvailabilityNotes}
+                  &rdquo;
+                </p>
+              </div>
+            </div>
+          )}
+
+          <form onSubmit={handleSaveRescheduleTracking} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-brand-charcoal">
+                  Etapa del Radar
+                </label>
+                <select
+                  value={rescheduleStatus}
+                  onChange={(e) =>
+                    setRescheduleStatus(e.target.value as RescheduleStatus)
+                  }
+                  className={inputClass}
+                >
+                  <option value="validating">1. Validación de Acceso</option>
+                  <option value="monitoring">2. Monitoreo Activo</option>
+                  <option value="rescheduled">3. Cita Reprogramada</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-brand-charcoal">
+                  Cita Original (Antes)
+                </label>
+                <input
+                  type="text"
+                  value={originalDate}
+                  onChange={(e) => setOriginalDate(e.target.value)}
+                  placeholder="Ej. 14 Nov 2027"
+                  className={inputClass}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-brand-charcoal">
+                  Ventana Objetivo
+                </label>
+                <input
+                  type="text"
+                  value={targetWindow}
+                  onChange={(e) => setTargetWindow(e.target.value)}
+                  placeholder="Ej. Marzo – Mayo 2027"
+                  className={inputClass}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-brand-charcoal">
+                  Nueva Fecha Confirmada
+                </label>
+                <input
+                  type="text"
+                  value={newConfirmedDate}
+                  onChange={(e) => setNewConfirmedDate(e.target.value)}
+                  placeholder="Ej. 22 Abr 2027"
+                  className={inputClass}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-brand-charcoal">
+                  Etiqueta de Ahorro
+                </label>
+                <input
+                  type="text"
+                  value={monthsSaved}
+                  onChange={(e) => setMonthsSaved(e.target.value)}
+                  placeholder="Ej. 7 meses adelantados"
+                  className={inputClass}
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={savingReschedule}
+                className="inline-flex items-center gap-2 rounded-full bg-brand-red hover:bg-brand-charcoal px-6 py-3 text-xs font-bold text-white disabled:opacity-50 transition-all shadow-sm cursor-pointer"
+              >
+                <Save className="h-4 w-4" />
+                <span>
+                  {savingReschedule
+                    ? "Guardando radar..."
+                    : "Guardar Estado del Radar"}
+                </span>
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {/* RESPUESTAS DEL FORMULARIO INTELIGENTE (OCULTO PARA SOLO ADELANTO) */}
+      {!isRescheduleOnly && (
+        <section className="rounded-3xl bg-brand-white border border-brand-charcoal/10 p-6 sm:p-8 shadow-2xs space-y-5">
+          <div className="flex items-center justify-between border-b border-brand-platinum pb-4">
+            <div className="flex items-center gap-2.5">
+              <FileText className="h-5 w-5 text-brand-red" />
               <h3 className="font-display text-lg font-bold text-brand-charcoal">
-                Bóveda Documental del Expediente ({docsList.length} requisitos)
+                Respuestas del Formulario Inteligente (
+                {appData.destination === "JAPAN" ? "Japón MOFA" : "DS-160"})
               </h3>
-              <p className="text-xs text-brand-charcoal/70">
-                Revisa, previsualiza, descarga o emite dictamen sobre los soportes subidos por el cliente.
+            </div>
+            <span className="font-mono text-[11px] font-bold text-brand-charcoal/65">
+              {piiRevealed
+                ? "🔓 BÓVEDA PII DESBLOQUEADA"
+                : "🔒 BÓVEDA PII SELLADA"}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+            <div className="rounded-2xl bg-brand-platinum/40 p-4 border border-brand-charcoal/10">
+              <span className="text-[10px] font-mono font-bold uppercase text-brand-red block">
+                CÉDULA / DNI (PII)
+              </span>
+              <p className="font-mono text-sm font-bold text-brand-charcoal mt-1">
+                {piiRevealed
+                  ? unmaskedVaultPii?.nationalId || fd.nationalId || "Pendiente"
+                  : maskSensitiveValue(fd.nationalId)}
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-brand-platinum/40 p-4 border border-brand-charcoal/10">
+              <span className="text-[10px] font-mono font-bold uppercase text-brand-red block">
+                PASAPORTE (PII)
+              </span>
+              <p className="font-mono text-sm font-bold text-brand-charcoal mt-1">
+                {piiRevealed
+                  ? unmaskedVaultPii?.passportNumber ||
+                    fd.passportNumber ||
+                    "Pendiente"
+                  : maskSensitiveValue(fd.passportNumber)}
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-brand-platinum/40 p-4 border border-brand-charcoal/10">
+              <span className="text-[10px] font-mono font-bold uppercase text-brand-red block">
+                INGRESOS MENSUALES (PII)
+              </span>
+              <p className="font-mono text-sm font-bold text-brand-charcoal mt-1">
+                {piiRevealed
+                  ? unmaskedVaultPii?.monthlyIncomeCop ||
+                    fd.monthlyIncomeCop ||
+                    "Pendiente"
+                  : maskSensitiveValue(fd.monthlyIncomeCop)}
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-brand-platinum/40 p-4 border border-brand-charcoal/10">
+              <span className="text-[10px] font-mono font-bold uppercase text-brand-red block">
+                TELÉFONO MÓVIL (PII)
+              </span>
+              <p className="font-mono text-sm font-bold text-brand-charcoal mt-1">
+                {piiRevealed
+                  ? unmaskedVaultPii?.mobilePhone ||
+                    fd.mobilePhone ||
+                    "Pendiente"
+                  : maskSensitiveValue(fd.mobilePhone)}
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-brand-platinum/30 p-4 border border-brand-platinum">
+              <span className="text-[10px] font-bold uppercase text-brand-charcoal/60 block">
+                Fecha Llegada & Duración
+              </span>
+              <p className="font-bold text-brand-charcoal mt-1">
+                {fd.intendedArrivalDate || "---"} (
+                {fd.intendedStayDuration || "---"})
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-brand-platinum/30 p-4 border border-brand-platinum">
+              <span className="text-[10px] font-bold uppercase text-brand-charcoal/60 block">
+                Ciudades Destino
+              </span>
+              <p className="font-bold text-brand-charcoal mt-1">
+                {fd.destinationCities || "Pendiente"}
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-brand-platinum/30 p-4 border border-brand-platinum">
+              <span className="text-[10px] font-bold uppercase text-brand-charcoal/60 block">
+                Empresa y Cargo
+              </span>
+              <p className="font-bold text-brand-charcoal mt-1">
+                {fd.employerOrBusinessName || "---"} • {fd.jobTitle || "---"}
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-brand-platinum/30 p-4 border border-brand-platinum">
+              <span className="text-[10px] font-bold uppercase text-brand-charcoal/60 block">
+                Rechazos Previos / Viajes
+              </span>
+              <p className="font-bold text-brand-charcoal mt-1">
+                Rechazos: {fd.previousVisaRefusal || "No"} •{" "}
+                {fd.internationalTravelHistory || "Sin viajes"}
               </p>
             </div>
           </div>
+        </section>
+      )}
 
-          {profile?.role === "admin" && isCaseConcluded && (
-            <button
-              type="button"
-              onClick={handleZeroTrustPurgeVault}
-              disabled={purgingVault}
-              className="inline-flex items-center gap-2 rounded-full border border-brand-red/40 bg-brand-red/10 hover:bg-brand-red hover:text-white px-4 py-2 text-xs font-bold text-brand-red transition-all cursor-pointer"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>
-                {purgingVault
-                  ? "Purgando Storage..."
-                  : "Purga Post-Trámite (Zero-Trust)"}
-              </span>
-            </button>
-          )}
-        </div>
+      {/* BÓVEDA DOCUMENTAL DEL EXPEDIENTE (OCULTA PARA SOLO ADELANTO) */}
+      {!isRescheduleOnly && (
+        <section className="rounded-3xl bg-brand-white border border-brand-charcoal/10 p-6 sm:p-8 shadow-2xs space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-brand-platinum pb-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-charcoal text-white">
+                <FolderLock className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="font-display text-lg font-bold text-brand-charcoal">
+                  Bóveda Documental del Expediente ({docsList.length}{" "}
+                  requisitos)
+                </h3>
+                <p className="text-xs text-brand-charcoal/70">
+                  Revisa, previsualiza, descarga o emite dictamen sobre los
+                  soportes subidos por el cliente.
+                </p>
+              </div>
+            </div>
 
-        <div className="divide-y divide-brand-platinum border border-brand-charcoal/10 rounded-2xl overflow-hidden">
-          {docsList.map((docItem) => {
-            const hasUploadedFile = Boolean(docItem.fileUrl);
-            const isVerified = docItem.status === "verified";
-            const isRejected = docItem.status === "rejected";
-            const isThisDocReviewing = reviewingDocId === docItem.id;
-            const isThisDocDeleting = deletingDocId === docItem.id;
-            const isConfirmingDelete = confirmingDeleteDocId === docItem.id;
-
-            const statusBadge =
-              docItem.status === "verified"
-                ? {
-                    text: "Verificado",
-                    cls: "bg-emerald-500/15 text-emerald-800 border-emerald-500/30",
-                  }
-                : docItem.status === "uploaded"
-                ? {
-                    text: "Listo para Revisión",
-                    cls: "bg-amber-500/15 text-amber-900 border-amber-500/30",
-                  }
-                : docItem.status === "rejected"
-                ? {
-                    text: "Ajuste Solicitado",
-                    cls: "bg-brand-red/15 text-brand-red border-brand-red/30",
-                  }
-                : {
-                    text: "Esperando al Cliente",
-                    cls: "bg-brand-platinum text-brand-charcoal/65 border-brand-charcoal/10",
-                  };
-
-            return (
-              <div
-                key={docItem.id}
-                className="p-5 bg-brand-white hover:bg-brand-platinum/20 transition-colors flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+            {isAdmin && isCaseConcluded && (
+              <button
+                type="button"
+                onClick={handleZeroTrustPurgeVault}
+                disabled={purgingVault}
+                className="inline-flex items-center gap-2 rounded-full border border-brand-red/40 bg-brand-red/10 hover:bg-brand-red hover:text-white px-4 py-2 text-xs font-bold text-brand-red transition-all cursor-pointer"
               >
-                <div className="space-y-1 max-w-xl">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="font-display text-sm font-bold text-brand-charcoal">
-                      {docItem.title}
-                    </span>
-                    <span
-                      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${statusBadge.cls}`}
-                    >
-                      {statusBadge.text}
-                    </span>
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>
+                  {purgingVault
+                    ? "Purgando Storage..."
+                    : "Purga Post-Trámite (Zero-Trust)"}
+                </span>
+              </button>
+            )}
+          </div>
+
+          <div className="divide-y divide-brand-platinum border border-brand-charcoal/10 rounded-2xl overflow-hidden">
+            {docsList.map((docItem) => {
+              const hasUploadedFile = Boolean(docItem.fileUrl);
+              const isVerified = docItem.status === "verified";
+              const isRejected = docItem.status === "rejected";
+              const isThisDocReviewing = reviewingDocId === docItem.id;
+              const isThisDocDeleting = deletingDocId === docItem.id;
+              const isConfirmingDelete = confirmingDeleteDocId === docItem.id;
+
+              const statusBadge =
+                docItem.status === "verified"
+                  ? {
+                      text: "Verificado",
+                      cls: "bg-emerald-500/15 text-emerald-800 border-emerald-500/30",
+                    }
+                  : docItem.status === "uploaded"
+                  ? {
+                      text: "Listo para Revisión",
+                      cls: "bg-amber-500/15 text-amber-900 border-amber-500/30",
+                    }
+                  : docItem.status === "rejected"
+                  ? {
+                      text: "Ajuste Solicitado",
+                      cls: "bg-brand-red/15 text-brand-red border-brand-red/30",
+                    }
+                  : {
+                      text: "Esperando al Cliente",
+                      cls: "bg-brand-platinum text-brand-charcoal/65 border-brand-charcoal/10",
+                    };
+
+              return (
+                <div
+                  key={docItem.id}
+                  className="p-5 bg-brand-white hover:bg-brand-platinum/20 transition-colors flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                >
+                  <div className="space-y-1 max-w-xl">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="font-display text-sm font-bold text-brand-charcoal">
+                        {docItem.title}
+                      </span>
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${statusBadge.cls}`}
+                      >
+                        {statusBadge.text}
+                      </span>
+                    </div>
+                    <p className="text-xs text-brand-charcoal/65">
+                      {docItem.description}
+                    </p>
+
+                    {hasUploadedFile && (
+                      <div className="pt-2 flex flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewVaultDoc(docItem)}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-brand-platinum/70 hover:bg-brand-charcoal hover:text-white px-3.5 py-2 text-xs font-bold text-brand-charcoal transition-colors cursor-pointer"
+                        >
+                          <Eye className="h-3.5 w-3.5 text-brand-red" />
+                          <span>Previsualizar</span>
+                        </button>
+
+                        <a
+                          href={docItem.fileUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          download
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-brand-charcoal text-white hover:bg-brand-red px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>Descargar Archivo</span>
+                        </a>
+
+                        {!isVerified && (
+                          <button
+                            type="button"
+                            disabled={isThisDocDeleting}
+                            onClick={() => {
+                              if (!isConfirmingDelete) {
+                                setConfirmingDeleteDocId(docItem.id);
+                                setTimeout(
+                                  () => setConfirmingDeleteDocId(null),
+                                  4000
+                                );
+                              } else {
+                                handleDeleteSingleDocument(docItem);
+                              }
+                            }}
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold transition-all cursor-pointer ml-auto ${
+                              isConfirmingDelete
+                                ? "bg-brand-red text-white px-2.5 py-1 rounded-lg animate-pulse"
+                                : "text-brand-charcoal/55 hover:text-brand-red"
+                            }`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>
+                              {isThisDocDeleting
+                                ? "Eliminando..."
+                                : isConfirmingDelete
+                                ? "¿Confirmar?"
+                                : "Eliminar archivo"}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  <p className="text-xs text-brand-charcoal/65">
-                    {docItem.description}
-                  </p>
 
-                  {hasUploadedFile && (
-                    <div className="pt-2 flex flex-wrap items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => setPreviewVaultDoc(docItem)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-brand-platinum/70 hover:bg-brand-charcoal hover:text-white px-3.5 py-2 text-xs font-bold text-brand-charcoal transition-colors cursor-pointer"
-                      >
-                        <Eye className="h-3.5 w-3.5 text-brand-red" />
-                        <span>Previsualizar</span>
-                      </button>
-
-                      <a
-                        href={docItem.fileUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        download
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-brand-charcoal text-white hover:bg-brand-red px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        <span>Descargar Archivo</span>
-                      </a>
-
-                      {!isVerified && (
+                  {hasUploadedFile ? (
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+                      {isVerified ? (
                         <button
                           type="button"
                           disabled={isThisDocDeleting}
                           onClick={() => {
                             if (!isConfirmingDelete) {
                               setConfirmingDeleteDocId(docItem.id);
-                              setTimeout(() => setConfirmingDeleteDocId(null), 4000);
+                              setTimeout(
+                                () => setConfirmingDeleteDocId(null),
+                                4000
+                              );
                             } else {
                               handleDeleteSingleDocument(docItem);
                             }
                           }}
-                          className={`inline-flex items-center gap-1 text-[11px] font-semibold transition-all cursor-pointer ml-auto ${
+                          title={
                             isConfirmingDelete
-                              ? "bg-brand-red text-white px-2.5 py-1 rounded-lg animate-pulse"
-                              : "text-brand-charcoal/55 hover:text-brand-red"
+                              ? "Haz clic de nuevo para confirmar"
+                              : "Eliminar archivo aprobado"
+                          }
+                          className={`flex h-10 items-center justify-center rounded-xl border transition-all cursor-pointer px-3.5 ${
+                            isConfirmingDelete
+                              ? "bg-brand-red text-white border-brand-red animate-pulse text-xs font-bold gap-1.5"
+                              : "border-brand-charcoal/15 bg-brand-platinum/50 hover:bg-brand-red hover:text-white hover:border-brand-red text-brand-charcoal/70"
                           }`}
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          <span>
-                            {isThisDocDeleting
-                              ? "Eliminando..."
-                              : isConfirmingDelete
-                              ? "¿Confirmar?"
-                              : "Eliminar archivo"}
-                          </span>
+                          <Trash2 className="h-4 w-4 shrink-0" />
+                          {isConfirmingDelete && <span>¿Eliminar?</span>}
                         </button>
+                      ) : (
+                        <>
+                          <input
+                            type="text"
+                            disabled={isRejected || isThisDocReviewing}
+                            value={docFeedbackMap[docItem.id] || ""}
+                            onChange={(e) =>
+                              setDocFeedbackMap((prev) => ({
+                                ...prev,
+                                [docItem.id]: e.target.value,
+                              }))
+                            }
+                            placeholder={
+                              isRejected
+                                ? "Ajuste ya solicitado (esperando al cliente)"
+                                : "Observación (si pides ajuste)..."
+                            }
+                            className={`h-10 sm:w-56 rounded-xl border px-3 text-xs focus:outline-none ${
+                              isRejected
+                                ? "bg-brand-platinum border-brand-charcoal/10 text-brand-charcoal/50 cursor-not-allowed"
+                                : "bg-brand-platinum/50 border-brand-charcoal/15 text-brand-charcoal focus:bg-white focus:border-brand-red"
+                            }`}
+                          />
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isRejected || isThisDocReviewing}
+                              onClick={() =>
+                                handleReviewDocument(docItem, "verified")
+                              }
+                              className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2.5 text-xs font-bold text-white transition-all ${
+                                isRejected
+                                  ? "bg-brand-charcoal/30 cursor-not-allowed"
+                                  : "bg-brand-charcoal hover:bg-emerald-600 cursor-pointer"
+                              }`}
+                            >
+                              {isThisDocReviewing &&
+                              reviewActionType === "verified" ? (
+                                <>
+                                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                                  <span>Aprobando...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  <span>Aprobar</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isRejected || isThisDocReviewing}
+                              onClick={() =>
+                                handleReviewDocument(docItem, "rejected")
+                              }
+                              className={`inline-flex items-center gap-1.5 rounded-xl border px-4 py-2.5 text-xs font-bold transition-all ${
+                                isRejected
+                                  ? "border-brand-red/20 bg-brand-red/5 text-brand-red/40 cursor-not-allowed"
+                                  : "border-brand-red/30 bg-brand-red/10 hover:bg-brand-red hover:text-white text-brand-red cursor-pointer"
+                              }`}
+                            >
+                              {isThisDocReviewing &&
+                              reviewActionType === "rejected" ? (
+                                <>
+                                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-brand-red border-t-transparent" />
+                                  <span>Enviando...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <XCircle className="h-3.5 w-3.5" />
+                                  <span>Ajuste</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </>
                       )}
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 text-xs text-brand-charcoal/50 font-medium shrink-0">
+                      <Clock className="h-3.5 w-3.5" />
+                      <span>Sin archivo cargado por el titular</span>
                     </div>
                   )}
                 </div>
-
-                {hasUploadedFile ? (
-                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
-                    {isVerified ? (
-                      <button
-                        type="button"
-                        disabled={isThisDocDeleting}
-                        onClick={() => {
-                          if (!isConfirmingDelete) {
-                            setConfirmingDeleteDocId(docItem.id);
-                            setTimeout(() => setConfirmingDeleteDocId(null), 4000);
-                          } else {
-                            handleDeleteSingleDocument(docItem);
-                          }
-                        }}
-                        title={isConfirmingDelete ? "Haz clic de nuevo para confirmar" : "Eliminar archivo aprobado"}
-                        className={`flex h-10 items-center justify-center rounded-xl border transition-all cursor-pointer px-3.5 ${
-                          isConfirmingDelete
-                            ? "bg-brand-red text-white border-brand-red animate-pulse text-xs font-bold gap-1.5"
-                            : "border-brand-charcoal/15 bg-brand-platinum/50 hover:bg-brand-red hover:text-white hover:border-brand-red text-brand-charcoal/70"
-                        }`}
-                      >
-                        <Trash2 className="h-4 w-4 shrink-0" />
-                        {isConfirmingDelete && <span>¿Eliminar?</span>}
-                      </button>
-                    ) : (
-                      <>
-                        <input
-                          type="text"
-                          disabled={isRejected || isThisDocReviewing}
-                          value={docFeedbackMap[docItem.id] || ""}
-                          onChange={(e) =>
-                            setDocFeedbackMap((prev) => ({
-                              ...prev,
-                              [docItem.id]: e.target.value,
-                            }))
-                          }
-                          placeholder={
-                            isRejected
-                              ? "Ajuste ya solicitado (esperando al cliente)"
-                              : "Observación (si pides ajuste)..."
-                          }
-                          className={`h-10 sm:w-56 rounded-xl border px-3 text-xs focus:outline-none ${
-                            isRejected
-                              ? "bg-brand-platinum border-brand-charcoal/10 text-brand-charcoal/50 cursor-not-allowed"
-                              : "bg-brand-platinum/50 border-brand-charcoal/15 text-brand-charcoal focus:bg-white focus:border-brand-red"
-                          }`}
-                        />
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={isRejected || isThisDocReviewing}
-                            onClick={() => handleReviewDocument(docItem, "verified")}
-                            className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2.5 text-xs font-bold text-white transition-all ${
-                              isRejected
-                                ? "bg-brand-charcoal/30 cursor-not-allowed"
-                                : "bg-brand-charcoal hover:bg-emerald-600 cursor-pointer"
-                            }`}
-                          >
-                            {isThisDocReviewing && reviewActionType === "verified" ? (
-                              <>
-                                <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
-                                <span>Aprobando...</span>
-                              </>
-                            ) : (
-                              <>
-                                <CheckCircle2 className="h-3.5 w-3.5" />
-                                <span>Aprobar</span>
-                              </>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isRejected || isThisDocReviewing}
-                            onClick={() => handleReviewDocument(docItem, "rejected")}
-                            className={`inline-flex items-center gap-1.5 rounded-xl border px-4 py-2.5 text-xs font-bold transition-all ${
-                              isRejected
-                                ? "border-brand-red/20 bg-brand-red/5 text-brand-red/40 cursor-not-allowed"
-                                : "border-brand-red/30 bg-brand-red/10 hover:bg-brand-red hover:text-white text-brand-red cursor-pointer"
-                            }`}
-                          >
-                            {isThisDocReviewing && reviewActionType === "rejected" ? (
-                              <>
-                                <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-brand-red border-t-transparent" />
-                                <span>Enviando...</span>
-                              </>
-                            ) : (
-                              <>
-                                <XCircle className="h-3.5 w-3.5" />
-                                <span>Ajuste</span>
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      </>
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2 text-xs text-brand-charcoal/50 font-medium shrink-0">
-                    <Clock className="h-3.5 w-3.5" />
-                    <span>Sin archivo cargado por el titular</span>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </section>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* SECCIÓN UNIFICADA DE ENTREGABLES OFICIALES */}
       <section className="rounded-3xl bg-brand-white border border-brand-charcoal/10 p-6 sm:p-8 shadow-2xs space-y-6">
@@ -1413,10 +2053,12 @@ function AdminCaseWorkspaceContent() {
             </div>
             <div>
               <h3 className="font-display text-lg font-bold text-brand-charcoal">
-                Entregables Oficiales del Expediente ({officialDeliverablesList.length})
+                Entregables Oficiales del Expediente (
+                {officialDeliverablesList.length})
               </h3>
               <p className="text-xs text-brand-charcoal/70">
-                Gestiona, previsualiza, descarga o emite nuevos documentos oficiales para el cliente.
+                Gestiona, previsualiza, descarga o emite nuevos documentos
+                oficiales para el cliente.
               </p>
             </div>
           </div>
@@ -1437,7 +2079,8 @@ function AdminCaseWorkspaceContent() {
                     {deliv.label}
                   </h4>
                   <p className="text-xs text-brand-charcoal/70 truncate">
-                    📄 {deliv.fileName} • Emitido por {formatDisplayName(deliv.uploadedBy || "Especialista")}
+                    📄 {deliv.fileName} • Emitido por{" "}
+                    {formatDisplayName(deliv.uploadedBy || "Especialista")}
                   </p>
                 </div>
 
@@ -1476,7 +2119,8 @@ function AdminCaseWorkspaceContent() {
           </div>
         ) : (
           <div className="rounded-2xl bg-brand-platinum/30 p-5 text-center text-xs text-brand-charcoal/65">
-            Aún no se ha emitido ningún entregable oficial para este expediente. Utiliza el formulario inferior para adjuntar el primero.
+            Aún no se ha emitido ningún entregable oficial para este expediente.
+            Utiliza el formulario inferior para adjuntar el primero.
           </div>
         )}
 
@@ -1501,7 +2145,11 @@ function AdminCaseWorkspaceContent() {
                 required
                 value={delivLabel}
                 onChange={(e) => setDelivLabel(e.target.value)}
-                placeholder="Ej. Confirmación Oficial CEAC DS-160 / Schedule of Stay"
+                placeholder={
+                  isRescheduleOnly
+                    ? "Ej. Nueva Confirmación de Cita CAS + Embajada"
+                    : "Ej. Confirmación Oficial CEAC DS-160 / Schedule of Stay"
+                }
                 className={inputClass}
               />
             </div>
@@ -1512,7 +2160,9 @@ function AdminCaseWorkspaceContent() {
               </label>
               <label className="cursor-pointer group flex items-center justify-between h-11 rounded-xl border border-dashed border-brand-red/40 bg-brand-white px-3.5 text-xs font-semibold text-brand-charcoal hover:border-brand-red transition-all">
                 <span className="truncate">
-                  {delivFile ? `📄 ${delivFile.name}` : "Seleccionar archivo PDF o imagen..."}
+                  {delivFile
+                    ? `📄 ${delivFile.name}`
+                    : "Seleccionar archivo PDF o imagen..."}
                 </span>
                 <span className="rounded bg-brand-red px-2.5 py-1 text-[10px] font-bold text-white uppercase shrink-0">
                   Explorar
@@ -1554,14 +2204,17 @@ function AdminCaseWorkspaceContent() {
                 Programar Simulacro 1-a-1 (Google Meet)
               </h3>
               <p className="text-xs text-brand-charcoal/70">
-                Envía citación automática con calendario al correo y Sala Consular.
+                Envía citación automática con calendario al correo y Sala
+                Consular.
               </p>
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-brand-charcoal">Motivo de Sesión</label>
+              <label className="block text-xs font-semibold text-brand-charcoal">
+                Motivo de Sesión
+              </label>
               <input
                 type="text"
                 required
@@ -1572,7 +2225,9 @@ function AdminCaseWorkspaceContent() {
               />
             </div>
             <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-brand-charcoal">Fecha y Hora</label>
+              <label className="block text-xs font-semibold text-brand-charcoal">
+                Fecha y Hora
+              </label>
               <input
                 type="datetime-local"
                 required
@@ -1582,7 +2237,9 @@ function AdminCaseWorkspaceContent() {
               />
             </div>
             <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-brand-charcoal">Enlace Google Meet</label>
+              <label className="block text-xs font-semibold text-brand-charcoal">
+                Enlace Google Meet
+              </label>
               <input
                 type="url"
                 value={meetUrl}
@@ -1609,7 +2266,8 @@ function AdminCaseWorkspaceContent() {
         {scheduledMeetings.length > 0 && (
           <div className="pt-6 border-t border-brand-platinum space-y-3">
             <span className="text-[11px] font-bold uppercase tracking-wider text-brand-charcoal/60 block">
-              Historial de Sesiones con {clientName} ({scheduledMeetings.length})
+              Historial de Sesiones con {clientName} ({scheduledMeetings.length}
+              )
             </span>
             <div className="relative pl-6 space-y-4 before:absolute before:left-2.5 before:top-2 before:bottom-2 before:w-0.5 before:bg-brand-platinum">
               {scheduledMeetings.map((m) => (
@@ -1703,7 +2361,8 @@ function AdminCaseWorkspaceContent() {
                 eventos)
               </h3>
               <p className="text-xs text-brand-charcoal/70">
-                Historial cronológico inmutable de todas las acciones sobre este caso.
+                Historial cronológico inmutable de todas las acciones sobre este
+                caso.
               </p>
             </div>
           </div>
@@ -1769,7 +2428,9 @@ function AdminCaseWorkspaceContent() {
               <div className="flex items-center gap-3 shrink-0">
                 {(previewVaultDoc?.fileUrl || previewDeliverable?.fileUrl) && (
                   <a
-                    href={previewVaultDoc?.fileUrl || previewDeliverable?.fileUrl}
+                    href={
+                      previewVaultDoc?.fileUrl || previewDeliverable?.fileUrl
+                    }
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1.5 rounded-full bg-white/10 hover:bg-brand-red px-4 py-1.5 text-xs font-bold text-white transition-colors"
