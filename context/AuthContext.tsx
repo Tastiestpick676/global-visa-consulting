@@ -27,9 +27,12 @@ import {
   VisaApplication,
 } from "@/types/visa";
 import {
+  confirmServerGoogleSession,
+  ensureApplicationInitialized,
+  ensureUserProfileInitialized,
   formatDisplayName,
-  initializeUserAndApplication,
   recordSystemLog,
+  revokeServerTwoFactorSession,
 } from "@/lib/firebase/db";
 
 interface SignInResult {
@@ -85,8 +88,37 @@ const TWO_FACTOR_VERIFIED_KEY = "gvc_2fa_verified";
 const PENDING_2FA_KEY = "gvc_pending_2fa_challenge";
 const MAX_SESSION_MS = 8 * 60 * 60 * 1000;
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
-const FALLBACK_64_HEX_PROOF =
-  "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+
+function extractTimestampMs(raw: unknown): number {
+  if (!raw) return 0;
+  if (typeof (raw as any)?.toMillis === "function") {
+    return (raw as any).toMillis();
+  }
+  if (typeof (raw as any)?.seconds === "number") {
+    return (raw as any).seconds * 1000;
+  }
+  if (typeof raw === "string") {
+    const parsed = Date.parse(raw);
+    return isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
+
+function hasValidServerTwoFactorStamp(
+  pData: UserProfile & {
+    twoFactorVerified?: boolean;
+    twoFactorProof?: string;
+    twoFactorExpiresAt?: unknown;
+  }
+): boolean {
+  const expiresMs = extractTimestampMs(pData.twoFactorExpiresAt);
+  return (
+    pData.twoFactorVerified === true &&
+    typeof pData.twoFactorProof === "string" &&
+    pData.twoFactorProof.length === 64 &&
+    expiresMs > Date.now()
+  );
+}
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
@@ -123,34 +155,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const completeTwoFactorVerification = async (proof?: string) => {
-    isSigningInRef.current = false;
-    if (typeof window !== "undefined") {
-      sessionStorage.removeItem(PENDING_2FA_KEY);
-      sessionStorage.setItem(TWO_FACTOR_VERIFIED_KEY, "true");
-    }
-    setIsTwoFactorVerified(true);
-
-    if (auth.currentUser) {
-      try {
-        const validProof =
-          proof && proof.length === 64 ? proof : FALLBACK_64_HEX_PROOF;
-        await updateDoc(doc(db, "users", auth.currentUser.uid), {
-          twoFactorVerified: true,
-          twoFactorProof: validProof,
-          twoFactorVerifiedAt: new Date().toISOString(),
-        });
-      } catch {}
-    }
-  };
-
-  const setSimulateClientView = (val: boolean) => {
-    setSimulateClientViewState(val);
-    if (typeof window !== "undefined") {
-      localStorage.setItem(SIMULATE_CLIENT_KEY, String(val));
-    }
-  };
-
   const checkAllowedEmail = async (
     rawEmail: string
   ): Promise<PreApprovedUser | null> => {
@@ -165,6 +169,63 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     } catch {}
     return null;
+  };
+
+  /**
+   * Se invoca únicamente tras recibir `twoFactorProof` validado y sellado por el servidor.
+   * El cliente nunca escribe `twoFactorVerified: true` ni `twoFactorProof` en Firestore.
+   */
+  const completeTwoFactorVerification = async (proof?: string) => {
+    if (!proof || proof.length !== 64) {
+      throw new Error("INVALID_SERVER_2FA_PROOF");
+    }
+
+    const activeUser = auth.currentUser;
+    if (activeUser?.email) {
+      const cleanEmail = activeUser.email.trim().toLowerCase();
+      const [allowedData, userSnap] = await Promise.all([
+        checkAllowedEmail(cleanEmail),
+        getDoc(doc(db, "users", activeUser.uid)).catch(() => null),
+      ]);
+
+      const loadedProfile =
+        userSnap && userSnap.exists()
+          ? (userSnap.data() as UserProfile)
+          : null;
+
+      if (loadedProfile) {
+        setProfile(loadedProfile);
+      }
+
+      // Ahora que isTwoFactorCleared() es true en Firestore, aseguramos el expediente
+      await ensureApplicationInitialized(
+        activeUser.uid,
+        cleanEmail,
+        loadedProfile?.fullName ||
+          allowedData?.fullName ||
+          activeUser.displayName ||
+          "Titular Autorizado",
+        loadedProfile?.destination || allowedData?.destination || "USA",
+        loadedProfile?.role || allowedData?.role || "client",
+        loadedProfile?.planTier || allowedData?.planTier || "Priority Pro",
+        loadedProfile?.addOns || allowedData?.addOns || [],
+        allowedData?.coApplicants || []
+      ).catch(() => {});
+    }
+
+    isSigningInRef.current = false;
+    if (typeof window !== "undefined") {
+      sessionStorage.removeItem(PENDING_2FA_KEY);
+      sessionStorage.setItem(TWO_FACTOR_VERIFIED_KEY, "true");
+    }
+    setIsTwoFactorVerified(true);
+  };
+
+  const setSimulateClientView = (val: boolean) => {
+    setSimulateClientViewState(val);
+    if (typeof window !== "undefined") {
+      localStorage.setItem(SIMULATE_CLIENT_KEY, String(val));
+    }
   };
 
   useEffect(() => {
@@ -208,71 +269,42 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return;
         }
 
-        const cleanEmail = firebaseUser.email.trim().toLowerCase();
         const userRef = doc(db, "users", firebaseUser.uid);
-        let existingUserSnap = await getDoc(userRef);
+        const existingUserSnap = await getDoc(userRef);
 
         if (!existingUserSnap.exists()) {
-          const allowedData = await checkAllowedEmail(cleanEmail);
-
-          if (!allowedData) {
-            cleanupFirestoreStreams();
-            await firebaseSignOut(auth);
-            setUser(null);
-            setProfile(null);
-            setApplication(null);
-            setIsTwoFactorVerified(false);
-            setLoading(false);
-            return;
-          }
-
-          await initializeUserAndApplication(
-            firebaseUser.uid,
-            cleanEmail,
-            allowedData.fullName ||
-              firebaseUser.displayName ||
-              "Titular Autorizado",
-            allowedData.destination || "USA",
-            allowedData.role || "client",
-            allowedData.planTier || "Priority Pro",
-            allowedData.addOns || [],
-            allowedData.coApplicants || []
-          );
-          existingUserSnap = await getDoc(userRef);
+          cleanupFirestoreStreams();
+          sessionStorage.removeItem(TWO_FACTOR_VERIFIED_KEY);
+          await firebaseSignOut(auth);
+          setUser(null);
+          setProfile(null);
+          setApplication(null);
+          setIsTwoFactorVerified(false);
+          setLoading(false);
+          return;
         }
 
-        if (existingUserSnap.exists()) {
-          const pData = existingUserSnap.data() as UserProfile & {
-            twoFactorVerified?: boolean;
-          };
-          if (pData.twoFactorVerified === false) {
-            sessionStorage.removeItem(TWO_FACTOR_VERIFIED_KEY);
-            setIsTwoFactorVerified(false);
-            await firebaseSignOut(auth);
-            setUser(null);
-            setProfile(null);
-            setApplication(null);
-            setLoading(false);
-            return;
-          }
-          setProfile(pData);
+        const pData = existingUserSnap.data() as UserProfile & {
+          twoFactorVerified?: boolean;
+          twoFactorProof?: string;
+          twoFactorExpiresAt?: unknown;
+        };
+
+        if (!hasValidServerTwoFactorStamp(pData)) {
+          sessionStorage.removeItem(TWO_FACTOR_VERIFIED_KEY);
+          setIsTwoFactorVerified(false);
+          await firebaseSignOut(auth);
+          setUser(null);
+          setProfile(null);
+          setApplication(null);
+          setLoading(false);
+          return;
         }
 
+        setProfile(pData);
         setIsTwoFactorVerified(true);
         setUser(firebaseUser);
-
-        unsubProfileRef.current = onSnapshot(
-          doc(db, "users", firebaseUser.uid),
-          (snap) => {
-            if (snap.exists()) {
-              setProfile(snap.data() as UserProfile);
-            }
-            setLoading(false);
-          },
-          () => {
-            setLoading(false);
-          }
-        );
+        setLoading(false);
       } catch {
         setLoading(false);
       }
@@ -284,16 +316,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // Streams en tiempo real de users/{uid} y applications/{uid} solo tras 2FA verificado
   useEffect(() => {
-    if (unsubAppRef.current) {
-      unsubAppRef.current();
-      unsubAppRef.current = null;
-    }
+    cleanupFirestoreStreams();
 
     if (!user || !isTwoFactorVerified || isSigningOutRef.current) {
       setApplication(null);
       return;
     }
+
+    unsubProfileRef.current = onSnapshot(
+      doc(db, "users", user.uid),
+      (snap) => {
+        if (snap.exists()) {
+          setProfile(snap.data() as UserProfile);
+        }
+      },
+      () => {}
+    );
 
     unsubAppRef.current = onSnapshot(
       doc(db, "applications", user.uid),
@@ -308,10 +348,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     );
 
     return () => {
-      if (unsubAppRef.current) {
-        unsubAppRef.current();
-        unsubAppRef.current = null;
-      }
+      cleanupFirestoreStreams();
     };
   }, [user, isTwoFactorVerified]);
 
@@ -327,19 +364,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let idleTimer: ReturnType<typeof setTimeout>;
 
     const enforceZeroTrustLogout = async (reason: string) => {
-      await signOut();
       try {
         await recordSystemLog({
           category: "SECURITY_AUTH",
           eventType: "Expiración Automática de Sesión (Zero-Trust)",
           outcome: "INFO",
-          actorEmail: user.email || "usuario",
+          actorEmail: user.email || "",
           actorName: profile?.fullName || user.displayName || "Usuario",
           actorRole: profile?.role || "client",
           targetResource: "Token de Sesión 8h",
           details: reason,
         });
       } catch {}
+      await signOut();
     };
 
     const resetIdleTimer = () => {
@@ -413,15 +450,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (allowedData && (!userSnap || !userSnap.exists())) {
-        await initializeUserAndApplication(
+        await ensureUserProfileInitialized(
           cred.user.uid,
           cleanEmail,
           allowedData.fullName || cred.user.displayName || "Titular Autorizado",
           allowedData.destination || "USA",
           allowedData.role || "client",
           allowedData.planTier || "Priority Pro",
-          allowedData.addOns || [],
-          allowedData.coApplicants || []
+          allowedData.addOns || []
         );
         userSnap = await getDoc(doc(db, "users", cred.user.uid)).catch(
           () => null
@@ -455,9 +491,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           cleanEmail
       );
 
+      // Revoca cualquier sello 2FA previo hasta completar el nuevo desafío OTP
       updateDoc(doc(db, "users", cred.user.uid), {
         twoFactorVerified: false,
         twoFactorProof: "",
+        updatedAt: new Date().toISOString(),
       }).catch(() => {});
 
       recordSystemLog({
@@ -483,17 +521,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (typeof window !== "undefined") {
         sessionStorage.removeItem(PENDING_2FA_KEY);
       }
-      recordSystemLog({
-        category: "SECURITY_AUTH",
-        eventType: "Intento de Login Fallido",
-        outcome: "WARNING",
-        actorEmail: cleanEmail,
-        actorName: cleanEmail,
-        actorRole: "anonymous",
-        targetResource: "Portal de Acceso",
-        details:
-          "Credenciales inválidas o cuenta pendiente de configuración de clave.",
-      }).catch(() => {});
       throw err;
     }
   };
@@ -520,21 +547,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isSigningInRef.current = false;
         cleanupFirestoreStreams();
         await firebaseSignOut(auth);
-        recordSystemLog({
-          category: "SECURITY_AUTH",
-          eventType: "Acceso Google Bloqueado (No Provisionado)",
-          outcome: "WARNING",
-          actorEmail: cleanEmail || "desconocido",
-          actorName: cred.user.displayName || cleanEmail,
-          actorRole: "anonymous",
-          targetResource: "Google OAuth 2.0",
-          details: `Cuenta de Google (${cleanEmail}) rechazada por no tener expediente activo.`,
-        }).catch(() => {});
         throw new Error("UNREGISTERED_USER");
       }
 
       if (allowedData && (!userSnap || !userSnap.exists())) {
-        await initializeUserAndApplication(
+        await ensureUserProfileInitialized(
           cred.user.uid,
           cleanEmail,
           allowedData.fullName ||
@@ -543,24 +560,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           allowedData.destination || "USA",
           allowedData.role || "client",
           allowedData.planTier || "Priority Pro",
-          allowedData.addOns || [],
-          allowedData.coApplicants || []
+          allowedData.addOns || []
         );
         userSnap = await getDoc(doc(db, "users", cred.user.uid)).catch(
           () => null
         );
       }
 
-      await updateDoc(doc(db, "users", cred.user.uid), {
-        twoFactorVerified: true,
-        twoFactorProof: FALLBACK_64_HEX_PROOF,
-        twoFactorVerifiedAt: new Date().toISOString(),
-      }).catch(() => {});
+      // Sellado criptográfico 2FA exclusivamente desde el servidor tras validar Google OAuth
+      const serverConfirm = await confirmServerGoogleSession();
+      if (!serverConfirm.ok || !serverConfirm.twoFactorProof) {
+        isSigningInRef.current = false;
+        cleanupFirestoreStreams();
+        await firebaseSignOut(auth);
+        throw new Error("SERVER_2FA_STAMP_FAILED");
+      }
 
       const loadedProfile =
         userSnap && userSnap.exists()
           ? (userSnap.data() as UserProfile)
           : null;
+
+      // Ahora que el servidor selló 2FA, creamos el expediente si es primer ingreso
+      await ensureApplicationInitialized(
+        cred.user.uid,
+        cleanEmail,
+        loadedProfile?.fullName ||
+          allowedData?.fullName ||
+          cred.user.displayName ||
+          "Titular Autorizado",
+        loadedProfile?.destination || allowedData?.destination || "USA",
+        loadedProfile?.role || allowedData?.role || "client",
+        loadedProfile?.planTier || allowedData?.planTier || "Priority Pro",
+        loadedProfile?.addOns || allowedData?.addOns || [],
+        allowedData?.coApplicants || []
+      );
 
       if (typeof window !== "undefined") {
         localStorage.setItem(SESSION_START_KEY, String(Date.now()));
@@ -587,13 +621,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       recordSystemLog({
         category: "SECURITY_AUTH",
-        eventType: "Inicio de Sesión Exitoso (Google OAuth + MFA)",
+        eventType: "Inicio de Sesión Exitoso (Google OAuth + Sello Server-Side)",
         outcome: "SUCCESS",
         actorEmail: cleanEmail,
         actorName: resolvedName,
         actorRole: resolvedRole,
         targetResource: "Google OAuth 2.0 • Token 8h",
-        details: "Autenticación federada con Google completada exitosamente.",
+        details:
+          "Autenticación federada con Google validada y sellada en servidor.",
       }).catch(() => {});
 
       return {
@@ -633,17 +668,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await sendPasswordResetEmail(auth, cleanEmail);
       } catch {}
     }
-
-    recordSystemLog({
-      category: "SECURITY_AUTH",
-      eventType: "Solicitud de Enlace Criptográfico de Contraseña",
-      outcome: "INFO",
-      actorEmail: cleanEmail,
-      actorName: cleanEmail,
-      actorRole: "anonymous",
-      targetResource: "Recuperación de Credenciales (Resend Custom HTML)",
-      details: `Se procesó solicitud de enlace de contraseña para ${cleanEmail}.`,
-    }).catch(() => {});
   };
 
   const signOut = async (): Promise<void> => {
@@ -665,22 +689,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionStorage.removeItem(PENDING_2FA_KEY);
     }
 
-    setIsTwoFactorVerified(false);
-    setSimulateClientViewState(false);
-    setUser(null);
-    setProfile(null);
-    setApplication(null);
-    setLoading(false);
-
-    if (currentUid) {
-      await updateDoc(doc(db, "users", currentUid), {
-        twoFactorVerified: false,
-        twoFactorProof: "",
-      }).catch(() => {});
-    }
-
     if (currentEmail) {
-      recordSystemLog({
+      await recordSystemLog({
         category: "SECURITY_AUTH",
         eventType: "Cierre de Sesión Manual",
         outcome: "INFO",
@@ -691,6 +701,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         details: "El usuario cerró su sesión de forma segura.",
       }).catch(() => {});
     }
+
+    if (currentUid) {
+      await Promise.allSettled([
+        updateDoc(doc(db, "users", currentUid), {
+          twoFactorVerified: false,
+          twoFactorProof: "",
+          updatedAt: new Date().toISOString(),
+        }),
+        revokeServerTwoFactorSession(),
+      ]);
+    }
+
+    setIsTwoFactorVerified(false);
+    setSimulateClientViewState(false);
+    setUser(null);
+    setProfile(null);
+    setApplication(null);
+    setLoading(false);
 
     try {
       await firebaseSignOut(auth);

@@ -35,6 +35,7 @@ import {
   PlanTier,
   RescheduleStatus,
   ScheduledMeetingItem,
+  SmartFormData,
   UserProfile,
   VaultDocumentItem,
   VisaApplication,
@@ -127,6 +128,28 @@ function maskSensitiveValue(raw?: string): string {
   const clean = raw.trim();
   if (clean.length <= 4) return "****";
   return `${"•".repeat(Math.max(4, clean.length - 4))}${clean.slice(-4)}`;
+}
+
+function isImagePreviewFile(fileName?: string, fileUrl?: string): boolean {
+  const target = (fileName || fileUrl || "").split("?")[0].toLowerCase();
+  return /\.(jpe?g|png|webp)$/.test(target);
+}
+
+function buildPurgedFormData(fd?: SmartFormData): SmartFormData {
+  return {
+    fullName: fd?.fullName || "",
+    nationalId: "PURGADO (ZERO-TRUST)",
+    passportNumber: "PURGADO (ZERO-TRUST)",
+    monthlyIncomeCop: "PURGADO (ZERO-TRUST)",
+    mobilePhone: "PURGADO (ZERO-TRUST)",
+    homeAddress: "",
+    employerOrBusinessName: "",
+    jobTitle: "",
+    workDescription: "",
+    accommodationDetails: "",
+    refusalExplanation: "",
+    internationalTravelHistory: "",
+  };
 }
 
 const NOTE_CATEGORY_META: Record<
@@ -1423,7 +1446,8 @@ function AdminCaseWorkspaceContent() {
 
     try {
       const safeName = delivFile.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const storagePath = `vault/${appData.id}/deliverable_${Date.now()}_${safeName}`;
+      // Ruta aislada /deliverables/{appId}/... solo editable por staff en storage.rules (F-16)
+      const storagePath = `deliverables/${appData.id}/deliverable_${Date.now()}_${safeName}`;
       const fileRef = ref(storage, storagePath);
 
       await uploadBytes(fileRef, delivFile);
@@ -1685,15 +1709,25 @@ function AdminCaseWorkspaceContent() {
     await fetchCaseDetails();
   };
 
+  /**
+   * Purga Criptográfica Zero-Trust Final (Cumplimiento Ley 1581 — F-06):
+   * - Borra archivos de Storage del titular, acompañantes y entregables oficiales.
+   * - Destruye todos los documentos de la subcolección private_pii/* (vault y co_*).
+   * - Anonimiza campos PII en formData del titular y de cada acompañante.
+   */
   const handleZeroTrustPurgeVault = async () => {
     if (!appData || !profile) return;
     const confirmed = window.confirm(
-      "¿Ejecutar Purga Criptográfica Zero-Trust Final? Se eliminarán definitivamente todos los archivos sensibles del titular y de todos los acompañantes de este expediente."
+      "¿Ejecutar Purga Criptográfica Zero-Trust Final (Ley 1581)? Se eliminarán definitivamente:\n• Todos los documentos y entregables en Storage (titular y acompañantes).\n• Toda la subcolección private_pii/* (cédulas, pasaportes, ingresos y teléfonos).\n• Los datos sensibles del formulario."
     );
     if (!confirmed) return;
 
     setPurgingVault(true);
+    setFeedback("");
+    setErrorMsg("");
+
     try {
+      // 1. Eliminar soportes del titular en Storage
       const rawDocs = Array.isArray(appData.documents)
         ? appData.documents
         : [];
@@ -1712,6 +1746,7 @@ function AdminCaseWorkspaceContent() {
         fileName: "PURGADO (ZERO-TRUST)",
       }));
 
+      // 2. Eliminar soportes de todos los acompañantes en Storage
       const rawCos = Array.isArray(appData.coApplicants)
         ? appData.coApplicants
         : [];
@@ -1727,6 +1762,7 @@ function AdminCaseWorkspaceContent() {
 
       const purgedCos: CoApplicantItem[] = rawCos.map((co) => ({
         ...co,
+        formData: buildPurgedFormData(co.formData),
         documents: (co.documents || []).map((d) => ({
           ...d,
           fileUrl: "",
@@ -1735,22 +1771,50 @@ function AdminCaseWorkspaceContent() {
         })),
       }));
 
+      // 3. Eliminar archivos de entregables oficiales en Storage
+      const rawDeliverables = Array.isArray(appData.officialDeliverables)
+        ? appData.officialDeliverables
+        : [];
+      for (const deliv of rawDeliverables) {
+        if (deliv.storagePath) {
+          try {
+            await deleteObject(ref(storage, deliv.storagePath));
+          } catch {}
+        }
+      }
+
+      // 4. Destruir completamente la subcolección aislada private_pii/* (vault + co_*)
+      let deletedPiiDocsCount = 0;
+      try {
+        const piiSnap = await getDocs(
+          collection(db, "applications", appData.id, "private_pii")
+        );
+        await Promise.all(
+          piiSnap.docs.map(async (piiDoc) => {
+            await deleteDoc(piiDoc.ref);
+            deletedPiiDocsCount += 1;
+          })
+        );
+      } catch {}
+
       const cleanActor = formatDisplayName(profile.fullName);
       const clientName = formatDisplayName(
         appData.formData?.fullName || appData.clientName || "Cliente"
       );
 
       const audit = buildAuditLogEntry(
-        "Ejecución de Purga Definitiva Zero-Trust",
-        `Todos los soportes sensibles del expediente${
-          rawCos.length > 0 ? " (incluyendo acompañantes del grupo)" : ""
-        } fueron eliminados de Firebase Storage tras concluir el trámite.`,
+        "Ejecución de Purga Definitiva Zero-Trust (Ley 1581)",
+        `Storage purgado (soportes + ${rawDeliverables.length} entregables), ${deletedPiiDocsCount} registro(s) de private_pii eliminados y formularios anonimizados${
+          rawCos.length > 0 ? " (incluyendo grupo familiar)" : ""
+        }.`,
         cleanActor,
         profile.role
       );
 
       await updateDoc(doc(db, "applications", appData.id), {
+        formData: buildPurgedFormData(appData.formData),
         documents: purgedDocs,
+        officialDeliverables: [],
         ...(purgedCos.length > 0 ? { coApplicants: purgedCos } : {}),
         auditLogs: [audit, ...(appData.auditLogs || [])],
         updatedAt: new Date().toISOString(),
@@ -1758,17 +1822,19 @@ function AdminCaseWorkspaceContent() {
 
       await recordSystemLog({
         category: "PII_VAULT",
-        eventType: "Purga Criptográfica Definitiva (Zero-Trust)",
+        eventType: "Purga Criptográfica Definitiva (Zero-Trust Ley 1581)",
         outcome: "CRITICAL",
         actorEmail: profile.email,
         actorName: cleanActor,
         actorRole: profile.role,
         targetResource: `${clientName} (${appData.destination})`,
-        details: `Se destruyeron permanentemente los archivos PII en Storage tras finalizar el proceso.`,
+        details: `Destrucción permanente completada: archivos de Storage, ${deletedPiiDocsCount} registros private_pii/* y campos PII del formulario.`,
       });
 
+      setUnmaskedPiiMap({});
+      setPiiRevealed(false);
       setFeedback(
-        "Purga Criptográfica Zero-Trust completada y registrada en el SIEM."
+        "Purga Criptográfica Zero-Trust completada (Storage + private_pii/* + formularios) y registrada en el SIEM."
       );
       await fetchCaseDetails();
     } catch {
@@ -1919,6 +1985,17 @@ function AdminCaseWorkspaceContent() {
       highlightBadge: hasPendingServiceChanges,
     },
   ];
+
+  const activePreviewUrl =
+    previewVaultDoc?.fileUrl || previewDeliverable?.fileUrl || "";
+  const activePreviewFileName =
+    previewVaultDoc?.fileName || previewDeliverable?.fileName || "";
+  const activePreviewTitle =
+    previewVaultDoc?.title || previewDeliverable?.label || "";
+  const activePreviewIsImage = isImagePreviewFile(
+    activePreviewFileName,
+    activePreviewUrl
+  );
 
   return (
     <div className="space-y-6 font-sans">
@@ -2372,7 +2449,7 @@ function AdminCaseWorkspaceContent() {
                   <Trash2 className="h-3.5 w-3.5" />
                   <span>
                     {purgingVault
-                      ? "Purgando Storage..."
+                      ? "Purgando PII y Storage..."
                       : "Purga Post-Trámite (Zero-Trust)"}
                   </span>
                 </button>
@@ -2899,7 +2976,7 @@ function AdminCaseWorkspaceContent() {
                     </span>
                     <input
                       type="file"
-                      accept=".pdf,image/*"
+                      accept=".pdf,image/jpeg,image/png,image/webp"
                       className="hidden"
                       onChange={(e) =>
                         setDelivFile(e.target.files?.[0] || null)
@@ -3697,7 +3774,7 @@ function AdminCaseWorkspaceContent() {
         </div>
       )}
 
-      {/* VISUALIZADOR INTERNO */}
+      {/* VISUALIZADOR INTERNO SEGURO (IMG PARA IMÁGENES / IFRAME SIN REFERRER PARA PDF) */}
       {(previewVaultDoc || previewDeliverable) && (
         <div
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4 sm:p-8"
@@ -3716,16 +3793,13 @@ function AdminCaseWorkspaceContent() {
                   VISOR OFICIAL • PRESIONA ESC PARA CERRAR
                 </span>
                 <h3 className="font-display text-base font-bold truncate">
-                  {previewVaultDoc?.title || previewDeliverable?.label} —{" "}
-                  {previewVaultDoc?.fileName || previewDeliverable?.fileName}
+                  {activePreviewTitle} — {activePreviewFileName}
                 </h3>
               </div>
               <div className="flex items-center gap-3 shrink-0">
-                {(previewVaultDoc?.fileUrl || previewDeliverable?.fileUrl) && (
+                {activePreviewUrl && (
                   <a
-                    href={
-                      previewVaultDoc?.fileUrl || previewDeliverable?.fileUrl
-                    }
+                    href={activePreviewUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1.5 rounded-full bg-white/10 hover:bg-brand-red px-4 py-1.5 text-xs font-bold text-white transition-colors"
@@ -3748,12 +3822,22 @@ function AdminCaseWorkspaceContent() {
               </div>
             </div>
 
-            <div className="flex-1 bg-brand-platinum overflow-auto min-h-[72vh] flex items-center justify-center">
-              <iframe
-                src={previewVaultDoc?.fileUrl || previewDeliverable?.fileUrl}
-                title={previewVaultDoc?.title || previewDeliverable?.label}
-                className="w-full h-[78vh] border-0 bg-white"
-              />
+            <div className="flex-1 bg-brand-platinum overflow-auto min-h-[72vh] flex items-center justify-center p-4">
+              {activePreviewIsImage ? (
+                <img
+                  src={activePreviewUrl}
+                  alt={activePreviewTitle}
+                  referrerPolicy="no-referrer"
+                  className="max-w-full max-h-[76vh] rounded-xl object-contain shadow-lg bg-white"
+                />
+              ) : (
+                <iframe
+                  src={activePreviewUrl}
+                  title={activePreviewTitle}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-[78vh] border-0 bg-white rounded-xl"
+                />
+              )}
             </div>
           </div>
         </div>

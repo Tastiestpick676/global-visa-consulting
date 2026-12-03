@@ -32,7 +32,7 @@ import { getWhatsAppUrl } from "@/lib/constants";
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_DURATION_MS = 5 * 60 * 1000;
 const OTP_LENGTH = 6;
-const RESEND_COOLDOWN_SECONDS = 30; // 30 segundos de bloqueo para el reenvío
+const RESEND_COOLDOWN_SECONDS = 30;
 
 export default function LoginPage() {
   const [mode, setMode] = useState<"login" | "forgot" | "2fa">("login");
@@ -62,7 +62,6 @@ export default function LoginPage() {
   const [resendingOtp, setResendingOtp] = useState(false);
   const [resendFeedback, setResendFeedback] = useState("");
 
-  // Estado para la cuenta regresiva del botón de reenvío OTP
   const [resendCountdown, setResendCountdown] = useState(0);
 
   const [failedAttempts, setFailedAttempts] = useState(0);
@@ -84,7 +83,6 @@ export default function LoginPage() {
   } = useAuth();
   const router = useRouter();
 
-  // Asegura que al entrar a /login (o regresar desde el navegador) siempre inicie en la vista base "login"
   useEffect(() => {
     setMode("login");
     setResetSentSuccess(false);
@@ -114,7 +112,6 @@ export default function LoginPage() {
     };
   }, []);
 
-  // Limpia los estados de 2FA cuando no hay sesión activa ni desafío en curso
   useEffect(() => {
     if (
       !loading &&
@@ -134,7 +131,6 @@ export default function LoginPage() {
     }
   }, [loading, user, mode]);
 
-  // Redirección automática si el usuario ya tiene sesión completa con 2FA
   useEffect(() => {
     if (
       !loading &&
@@ -196,7 +192,6 @@ export default function LoginPage() {
     return () => clearInterval(interval);
   }, [lockoutUntil]);
 
-  // Efecto para gestionar la cuenta regresiva de 30s del botón de reenvío OTP
   useEffect(() => {
     if (resendCountdown <= 0) return;
     const timer = setInterval(() => {
@@ -220,16 +215,19 @@ export default function LoginPage() {
       setLockoutUntil(lockTime);
       localStorage.setItem("gvc_auth_lockout_until", String(lockTime));
 
-      await recordSystemLog({
-        category: "SECURITY_AUTH",
-        eventType: "Bloqueo Temporal por Fuerza Bruta",
-        outcome: "CRITICAL",
-        actorEmail: targetEmail || "desconocido",
-        actorName: targetEmail || "Anónimo",
-        actorRole: "anonymous",
-        targetResource: "Escudo Anti-Brute-Force (Login)",
-        details: `Se activó el bloqueo de seguridad de 5 minutos tras alcanzar ${MAX_FAILED_ATTEMPTS} intentos fallidos consecutivos.`,
-      });
+      // Solo registra en SIEM si existe sesión autenticada (ej. intentos fallidos de 2FA)
+      if (pendingUserMeta) {
+        await recordSystemLog({
+          category: "SECURITY_AUTH",
+          eventType: "Bloqueo Temporal por Fuerza Bruta (2FA)",
+          outcome: "CRITICAL",
+          actorEmail: pendingUserMeta.email,
+          actorName: pendingUserMeta.fullName,
+          actorRole: pendingUserMeta.role,
+          targetResource: "Escudo Anti-Brute-Force (2FA)",
+          details: `Se activó el bloqueo de 5 minutos tras alcanzar ${MAX_FAILED_ATTEMPTS} intentos fallidos consecutivos en ${targetEmail}.`,
+        });
+      }
     }
   };
 
@@ -276,7 +274,6 @@ export default function LoginPage() {
         setDevOtpPreview(res.devOtpPreview);
       }
 
-      // Activamos el cooldown de 30s al enviar o reenviar exitosamente el código
       setResendCountdown(RESEND_COOLDOWN_SECONDS);
 
       if (isManualResend) {
@@ -450,7 +447,7 @@ export default function LoginPage() {
         otpChallengeToken,
       });
 
-      if (!verification.ok) {
+      if (!verification.ok || !verification.twoFactorProof) {
         await registerFailedAttempt(pendingUserMeta.email);
         await recordSystemLog({
           category: "SECURITY_AUTH",
@@ -464,6 +461,8 @@ export default function LoginPage() {
             verification.error ||
             "El usuario ingresó un código de 6 dígitos inválido.",
         });
+        setOtpDigits(Array(OTP_LENGTH).fill(""));
+        setTimeout(() => otpInputRefs.current[0]?.focus(), 50);
         setError(
           verification.error ||
             "El código de 6 dígitos no coincide. Verifica e inténtalo de nuevo."
@@ -477,14 +476,14 @@ export default function LoginPage() {
 
       await recordSystemLog({
         category: "SECURITY_AUTH",
-        eventType: "Verificación 2FA Exitosa (HMAC Validado en Servidor)",
+        eventType: "Verificación 2FA Exitosa (Sellado Server-Side)",
         outcome: "SUCCESS",
         actorEmail: pendingUserMeta.email,
         actorName: pendingUserMeta.fullName,
         actorRole: pendingUserMeta.role,
         targetResource: "Segundo Factor Server-Side (2FA OTP)",
         details:
-          "Autenticación de doble factor verificada criptográficamente en el servidor.",
+          "Autenticación de doble factor verificada y sellada criptográficamente en el servidor.",
       });
 
       const targetRoute =
@@ -505,6 +504,9 @@ export default function LoginPage() {
 
       router.replace(targetRoute);
     } catch {
+      setError(
+        "No se pudo completar la verificación segura. Solicita un nuevo código e inténtalo de nuevo."
+      );
       setSubmitting(false);
     }
   };
@@ -549,9 +551,9 @@ export default function LoginPage() {
     setUnregisteredAlert(false);
     setSubmitting(true);
     try {
+      // signInWithGoogle valida el token OAuth y sella 2FA directamente en servidor
       const result = await signInWithGoogle();
       resetSecurityCounters();
-      await completeTwoFactorVerification();
 
       const targetRoute =
         result.role === "admin" || result.role === "advisor"
@@ -568,6 +570,10 @@ export default function LoginPage() {
       isHandlingManualAuthRef.current = false;
       if (err?.message === "UNREGISTERED_USER") {
         setUnregisteredAlert(true);
+      } else if (err?.message === "SERVER_2FA_STAMP_FAILED") {
+        setError(
+          "No se pudo confirmar el sello de seguridad en el servidor. Inténtalo nuevamente en unos segundos."
+        );
       } else {
         setError("No se pudo iniciar sesión con Google. Inténtalo de nuevo.");
       }
@@ -614,8 +620,8 @@ export default function LoginPage() {
             <span>Seguridad Nivel Bancario • Zero-Trust</span>
           </div>
           <p className="text-xs text-white/75">
-            Protección activa de documentos sensibles, verificación 2FA
-            firmada en servidor y sesión segura con expiración automática.
+            Protección activa de documentos sensibles, verificación 2FA firmada
+            en servidor y sesión segura con expiración automática.
           </p>
         </div>
       </aside>
@@ -787,7 +793,9 @@ export default function LoginPage() {
                 </span>
                 <button
                   type="button"
-                  disabled={submitting || resendingOtp || isLocked || resendCountdown > 0}
+                  disabled={
+                    submitting || resendingOtp || isLocked || resendCountdown > 0
+                  }
                   onClick={() => dispatchTwoFactorOtp(pendingUserMeta, true)}
                   className="inline-flex items-center gap-1.5 font-bold text-brand-red hover:underline disabled:opacity-50 cursor-pointer"
                 >

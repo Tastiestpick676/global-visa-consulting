@@ -384,7 +384,12 @@ function DashboardLayoutInner({ children }: { children: ReactNode }) {
         await updateDoc(doc(db, "notifications", notif.id), { read: true });
       }
       setNotifOpen(false);
-      if (notif.link) {
+      // Protección anti-Open Redirect: solo navega a rutas internas seguras bajo /dashboard
+      if (
+        notif.link &&
+        notif.link.startsWith("/dashboard") &&
+        !notif.link.startsWith("//")
+      ) {
         router.push(notif.link);
       }
     } catch {}

@@ -6,7 +6,7 @@ import Link from "next/link";
 import { DashboardLayout } from "@/components/dashboard/DashboardLayout";
 import { useAuth } from "@/context/AuthContext";
 import { db } from "@/lib/firebase/config";
-import { collection, doc, getDoc, getDocs, updateDoc } from "firebase/firestore";
+import { doc, updateDoc } from "firebase/firestore";
 import {
   calculateApplicationMetrics,
   countFilledFormFields,
@@ -19,7 +19,7 @@ import {
   isRescheduleOnlyPlan,
 } from "@/lib/firebase/db";
 import { getWhatsAppUrl } from "@/lib/constants";
-import { CoApplicantItem, UserProfile, VaultDocumentItem } from "@/types/visa";
+import { CoApplicantItem, VaultDocumentItem } from "@/types/visa";
 import {
   FileText,
   FolderLock,
@@ -73,7 +73,6 @@ export default function ClientDashboardHomePage() {
     addOns: activeAddOns,
   });
 
-  const [advisorAvatar, setAdvisorAvatar] = useState<string>("");
   const [nowTime, setNowTime] = useState<number>(0);
 
   const [availabilityNotes, setAvailabilityNotes] = useState<string>("");
@@ -104,61 +103,13 @@ export default function ClientDashboardHomePage() {
         : "")
   );
 
-  useEffect(() => {
-    const loadAdvisorPhoto = async () => {
-      if (application?.assignedAdvisorPhotoUrl) {
-        setAdvisorAvatar(application.assignedAdvisorPhotoUrl);
-        return;
-      }
-
-      if (application?.assignedAdvisorId) {
-        try {
-          const snap = await getDoc(
-            doc(db, "users", application.assignedAdvisorId)
-          );
-          if (snap.exists()) {
-            const data = snap.data() as UserProfile;
-            setAdvisorAvatar(data.photoUrl || data.photoURL || "");
-            return;
-          }
-        } catch {}
-      }
-
-      if (
-        (profile?.role === "admin" || profile?.role === "advisor") &&
-        (profile.photoUrl || profile.photoURL || user?.photoURL)
-      ) {
-        setAdvisorAvatar(
-          profile.photoUrl || profile.photoURL || user?.photoURL || ""
-        );
-        return;
-      }
-
-      if (assignedAdvisorName) {
-        try {
-          const snap = await getDocs(collection(db, "users"));
-          snap.forEach((d) => {
-            const u = d.data() as UserProfile;
-            if (
-              formatDisplayName(u.fullName).toLowerCase() ===
-                assignedAdvisorName.toLowerCase() &&
-              (u.photoUrl || u.photoURL)
-            ) {
-              setAdvisorAvatar(u.photoUrl || u.photoURL || "");
-            }
-          });
-        } catch {}
-      }
-    };
-
-    loadAdvisorPhoto();
-  }, [
-    application?.assignedAdvisorId,
-    application?.assignedAdvisorPhotoUrl,
-    assignedAdvisorName,
-    profile,
-    user,
-  ]);
+  // Usa el avatar ya sincronizado en el expediente sin lanzar lecturas bloqueadas sobre /users
+  const advisorAvatar =
+    application?.assignedAdvisorPhotoUrl ||
+    ((profile?.role === "admin" || profile?.role === "advisor") &&
+    (profile.photoUrl || profile.photoURL || user?.photoURL)
+      ? profile.photoUrl || profile.photoURL || user?.photoURL || ""
+      : "");
 
   const handleSaveAvailability = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -2,31 +2,86 @@
 import { NextResponse } from "next/server";
 import crypto from "crypto";
 
-const OTP_SECRET =
-  process.env.OTP_HMAC_SECRET ||
-  process.env.RESEND_API_KEY ||
-  "gvc-zero-trust-default-hmac-secret-2026";
-
 const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutos estrictos
+const MAX_OTP_ATTEMPTS = 5;
+const TWO_FACTOR_SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 horas Zero-Trust
 
-const usedOtpTokens = new Map<string, number>();
+const IS_PROD = process.env.NODE_ENV === "production";
+
+// Rate limit rápido en memoria (complementado por persistencia de nonces en Firestore)
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 
-/**
- * Deriva una clave simétrica de 32 bytes (256 bits) a partir de OTP_SECRET
- * para cifrar el token de desafío con AES-256-GCM y no exponer metadatos en el cliente.
- */
-function getCipherKey(): Buffer {
-  return crypto.createHash("sha256").update(OTP_SECRET).digest();
+// Caché del token OAuth2 del Service Account (evita firmar RS256 en cada petición)
+let cachedServiceAccountToken: {
+  token: string;
+  projectId: string;
+  expiresAt: number;
+} | null = null;
+
+function getOtpSecret(): string {
+  const explicitSecret = process.env.OTP_HMAC_SECRET?.trim();
+  if (explicitSecret && explicitSecret.length >= 32) {
+    return explicitSecret;
+  }
+  if (IS_PROD) {
+    throw new Error("MISSING_OTP_HMAC_SECRET");
+  }
+  return (
+    explicitSecret ||
+    process.env.RESEND_API_KEY?.trim() ||
+    "dev-only-local-otp-secret-do-not-use-in-prod-2026"
+  );
 }
 
-/**
- * Genera el enlace oficial de restablecimiento de contraseña de Firebase (oobCode)
- * usando únicamente el módulo nativo `crypto` de Node.js y la API REST de Google.
- */
-async function generateFirebasePasswordResetLinkRest(
-  targetEmail: string
-): Promise<string | null> {
+function getCipherKey(): Buffer {
+  return crypto.createHash("sha256").update(getOtpSecret()).digest();
+}
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers.get("x-forwarded-for");
+  if (forwarded) {
+    return forwarded.split(",")[0].trim().slice(0, 64);
+  }
+  return req.headers.get("x-real-ip")?.trim().slice(0, 64) || "unknown";
+}
+
+function checkRateLimit(
+  key: string,
+  maxRequests = 10,
+  windowMs = 60_000
+): boolean {
+  const now = Date.now();
+  const entry = rateLimitMap.get(key);
+  if (!entry || now > entry.resetAt) {
+    rateLimitMap.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= maxRequests) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
+// ============================================================================
+// CLIENTE REST DE SERVICE ACCOUNT (IDENTITY TOOLKIT + FIRESTORE SERVER-SIDE)
+// ============================================================================
+
+async function getServiceAccountAuth(): Promise<{
+  accessToken: string;
+  projectId: string;
+} | null> {
+  const now = Date.now();
+  if (
+    cachedServiceAccountToken &&
+    now < cachedServiceAccountToken.expiresAt - 60_000
+  ) {
+    return {
+      accessToken: cachedServiceAccountToken.token,
+      projectId: cachedServiceAccountToken.projectId,
+    };
+  }
+
   const rawKey = process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
   if (!rawKey) return null;
 
@@ -41,7 +96,7 @@ async function generateFirebasePasswordResetLinkRest(
     if (!clientEmail || !privateKey || !projectId) return null;
     privateKey = privateKey.replace(/\\n/g, "\n");
 
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowSec = Math.floor(now / 1000);
     const header = Buffer.from(
       JSON.stringify({ alg: "RS256", typ: "JWT" })
     ).toString("base64url");
@@ -50,7 +105,7 @@ async function generateFirebasePasswordResetLinkRest(
         iss: clientEmail,
         sub: clientEmail,
         scope:
-          "https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/firebase",
+          "https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/datastore",
         aud: "https://oauth2.googleapis.com/token",
         iat: nowSec,
         exp: nowSec + 3600,
@@ -77,12 +132,189 @@ async function generateFirebasePasswordResetLinkRest(
     const accessToken = tokenData?.access_token;
     if (!accessToken) return null;
 
+    cachedServiceAccountToken = {
+      token: accessToken,
+      projectId,
+      expiresAt: now + 50 * 60 * 1000,
+    };
+
+    return { accessToken, projectId };
+  } catch {
+    return null;
+  }
+}
+
+async function firestoreRestGet(
+  docPath: string
+): Promise<Record<string, any> | null> {
+  const sa = await getServiceAccountAuth();
+  if (!sa) return null;
+
+  try {
+    const res = await fetch(
+      `https://firestore.googleapis.com/v1/projects/${sa.projectId}/databases/(default)/documents/${docPath}`,
+      {
+        headers: { Authorization: `Bearer ${sa.accessToken}` },
+        cache: "no-store",
+      }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.fields || null;
+  } catch {
+    return null;
+  }
+}
+
+async function firestoreRestPatch(
+  docPath: string,
+  fields: Record<string, any>,
+  maskFieldPaths: string[]
+): Promise<boolean> {
+  const sa = await getServiceAccountAuth();
+  if (!sa) return false;
+
+  try {
+    const params = new URLSearchParams();
+    maskFieldPaths.forEach((f) => params.append("updateMask.fieldPaths", f));
+
+    const res = await fetch(
+      `https://firestore.googleapis.com/v1/projects/${sa.projectId}/databases/(default)/documents/${docPath}?${params.toString()}`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${sa.accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ fields }),
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function stampServerTwoFactor(
+  uid: string,
+  twoFactorProof: string
+): Promise<boolean> {
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const expiresIso = new Date(now + TWO_FACTOR_SESSION_TTL_MS).toISOString();
+
+  return firestoreRestPatch(
+    `users/${uid}`,
+    {
+      twoFactorVerified: { booleanValue: true },
+      twoFactorProof: { stringValue: twoFactorProof },
+      twoFactorVerifiedAt: { stringValue: nowIso },
+      twoFactorExpiresAt: { timestampValue: expiresIso },
+      updatedAt: { stringValue: nowIso },
+    },
+    [
+      "twoFactorVerified",
+      "twoFactorProof",
+      "twoFactorVerifiedAt",
+      "twoFactorExpiresAt",
+      "updatedAt",
+    ]
+  );
+}
+
+async function revokeServerTwoFactor(uid: string): Promise<boolean> {
+  const nowIso = new Date().toISOString();
+  return firestoreRestPatch(
+    `users/${uid}`,
+    {
+      twoFactorVerified: { booleanValue: false },
+      twoFactorProof: { stringValue: "" },
+      updatedAt: { stringValue: nowIso },
+    },
+    ["twoFactorVerified", "twoFactorProof", "updatedAt"]
+  );
+}
+
+async function getUserSecurityState(uid: string): Promise<{
+  exists: boolean;
+  role: string;
+  twoFactorVerified: boolean;
+  twoFactorValid: boolean;
+}> {
+  const fields = await firestoreRestGet(`users/${uid}`);
+  if (!fields) {
+    return {
+      exists: false,
+      role: "",
+      twoFactorVerified: false,
+      twoFactorValid: false,
+    };
+  }
+
+  const role = String(fields.role?.stringValue || "");
+  const twoFactorVerified = Boolean(fields.twoFactorVerified?.booleanValue);
+  const twoFactorProof = String(fields.twoFactorProof?.stringValue || "");
+  const expiresAtRaw = fields.twoFactorExpiresAt?.timestampValue;
+  const expiresAtMs = expiresAtRaw ? Date.parse(expiresAtRaw) : 0;
+
+  const twoFactorValid =
+    twoFactorVerified &&
+    twoFactorProof.length === 64 &&
+    expiresAtMs > Date.now();
+
+  return {
+    exists: true,
+    role,
+    twoFactorVerified,
+    twoFactorValid,
+  };
+}
+
+async function getOtpNonceRecord(nonce: string): Promise<{
+  used: boolean;
+  attempts: number;
+} | null> {
+  const fields = await firestoreRestGet(`otp_nonces/${nonce}`);
+  if (!fields) return null;
+  return {
+    used: Boolean(fields.used?.booleanValue),
+    attempts: Number(fields.attempts?.integerValue || "0"),
+  };
+}
+
+async function upsertOtpNonceRecord(params: {
+  nonce: string;
+  uid: string;
+  used: boolean;
+  attempts: number;
+  expiresAtMs: number;
+}): Promise<boolean> {
+  return firestoreRestPatch(
+    `otp_nonces/${params.nonce}`,
+    {
+      uid: { stringValue: params.uid },
+      used: { booleanValue: params.used },
+      attempts: { integerValue: String(params.attempts) },
+      expiresAt: { timestampValue: new Date(params.expiresAtMs).toISOString() },
+      updatedAt: { stringValue: new Date().toISOString() },
+    },
+    ["uid", "used", "attempts", "expiresAt", "updatedAt"]
+  );
+}
+
+async function generateFirebasePasswordResetLinkRest(
+  targetEmail: string
+): Promise<string | null> {
+  const sa = await getServiceAccountAuth();
+  if (!sa) return null;
+
+  try {
     const oobRes = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/projects/${projectId}/accounts:sendOobCode`,
+      `https://identitytoolkit.googleapis.com/v1/projects/${sa.projectId}/accounts:sendOobCode`,
       {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${accessToken}`,
+          Authorization: `Bearer ${sa.accessToken}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -101,27 +333,11 @@ async function generateFirebasePasswordResetLinkRest(
   }
 }
 
-function checkRateLimit(
-  key: string,
-  maxRequests = 10,
-  windowMs = 60_000
-): boolean {
-  const now = Date.now();
-  const entry = rateLimitMap.get(key);
-  if (!entry || now > entry.resetAt) {
-    rateLimitMap.set(key, { count: 1, resetAt: now + windowMs });
-    return true;
-  }
-  if (entry.count >= maxRequests) {
-    return false;
-  }
-  entry.count += 1;
-  return true;
-}
-
-async function verifyFirebaseIdToken(
-  idToken: string
-): Promise<{ uid: string; email: string } | null> {
+async function verifyFirebaseIdToken(idToken: string): Promise<{
+  uid: string;
+  email: string;
+  signInProvider: string;
+} | null> {
   const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
   if (!apiKey || !idToken) return null;
 
@@ -137,10 +353,28 @@ async function verifyFirebaseIdToken(
     if (!res.ok) return null;
     const data = await res.json();
     const account = data?.users?.[0];
-    if (!account?.localId || !account?.email) return null;
+    if (!account?.localId || !account?.email || account.disabled === true) {
+      return null;
+    }
+
+    // Extraer el proveedor real usado en este token ya validado por Google
+    let signInProvider = "password";
+    try {
+      const parts = idToken.split(".");
+      if (parts.length === 3) {
+        const payload = JSON.parse(
+          Buffer.from(parts[1], "base64url").toString("utf8")
+        );
+        if (payload?.firebase?.sign_in_provider) {
+          signInProvider = String(payload.firebase.sign_in_provider);
+        }
+      }
+    } catch {}
+
     return {
       uid: String(account.localId),
       email: String(account.email).toLowerCase(),
+      signInProvider,
     };
   } catch {
     return null;
@@ -156,33 +390,46 @@ function escapeHtml(unsafe: string): string {
     .replace(/'/g, "&#039;");
 }
 
-function sanitizeCtaUrl(
-  rawUrl?: string,
-  requestOrigin?: string
-): string | undefined {
+function getTrustedBaseAppUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/$/, "");
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (
+        parsed.protocol === "https:" ||
+        (!IS_PROD && parsed.protocol === "http:")
+      ) {
+        return parsed.origin;
+      }
+    } catch {}
+  }
+  return IS_PROD ? "https://globalvisaconsult.com" : "http://localhost:3000";
+}
+
+function sanitizeCtaUrl(rawUrl?: string): string | undefined {
   if (!rawUrl) return undefined;
   try {
-    const parsed = new URL(
-      rawUrl,
-      requestOrigin || "https://globalvisaconsult.com"
-    );
+    const baseUrl = getTrustedBaseAppUrl();
+    const parsed = new URL(rawUrl, baseUrl);
     const allowedHosts = [
-      "localhost",
-      "127.0.0.1",
       "globalvisaconsult.com",
       "www.globalvisaconsult.com",
       "calendar.google.com",
       "meet.google.com",
+      ...(!IS_PROD ? ["localhost", "127.0.0.1"] : []),
     ];
-    const isAllowed =
+
+    const isAllowedHost =
       allowedHosts.includes(parsed.hostname) ||
-      parsed.hostname.endsWith(".vercel.app") ||
       parsed.hostname.endsWith(".globalvisaconsult.com");
 
-    if (
-      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
-      isAllowed
-    ) {
+    const isAllowedProtocol =
+      parsed.protocol === "https:" ||
+      (!IS_PROD &&
+        parsed.protocol === "http:" &&
+        (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1"));
+
+    if (isAllowedHost && isAllowedProtocol) {
       return parsed.toString();
     }
     return undefined;
@@ -191,16 +438,12 @@ function sanitizeCtaUrl(
   }
 }
 
-/**
- * Crea un token de desafío 2FA cifrado con AES-256-GCM (opaco ante el navegador)
- * para que ningún campo interno (uid, email, expiresAt, nonce) sea visible al inspeccionar el payload.
- */
 function createSignedOtpToken(uid: string, email: string, otpCode: string) {
   const expiresAt = Date.now() + OTP_TTL_MS;
   const nonce = crypto.randomBytes(12).toString("hex");
   const payload = `${uid}|${email.toLowerCase()}|${otpCode}|${expiresAt}|${nonce}`;
   const signature = crypto
-    .createHmac("sha256", OTP_SECRET)
+    .createHmac("sha256", getOtpSecret())
     .update(payload)
     .digest("hex");
 
@@ -220,135 +463,53 @@ function createSignedOtpToken(uid: string, email: string, otpCode: string) {
   ]);
   const authTag = cipher.getAuthTag();
 
-  // Formato opaco: Buffer binario (iv [12] + authTag [16] + ciphertext) en base64url
   const packed = Buffer.concat([iv, authTag, encrypted]).toString("base64url");
 
-  return { token: packed };
+  return { token: packed, nonce, expiresAt };
 }
 
-function verifySignedOtpToken(
-  token: string,
-  uid: string,
-  email: string,
-  otpGuess: string
-): { valid: boolean; reason?: string; twoFactorProof?: string } {
+function decryptOtpToken(token: string): {
+  uid: string;
+  email: string;
+  expiresAt: number;
+  nonce: string;
+  signature: string;
+} | null {
   try {
-    const now = Date.now();
-    for (const [k, exp] of usedOtpTokens.entries()) {
-      if (now > exp) usedOtpTokens.delete(k);
-    }
-
-    if (!token || !otpGuess || otpGuess.length !== 6) {
-      return {
-        valid: false,
-        reason: "Formato de código o token de desafío inválido.",
-      };
-    }
-
-    let tokenUid = "";
-    let tokenEmail = "";
-    let expiresAt = 0;
-    let nonce = "";
-    let signature = "";
-
     const rawBuf = Buffer.from(token, "base64url");
+    if (rawBuf.length <= 28) return null;
 
-    // Desempacar y descifrar AES-256-GCM
-    if (rawBuf.length > 28) {
-      try {
-        const iv = rawBuf.subarray(0, 12);
-        const authTag = rawBuf.subarray(12, 28);
-        const ciphertext = rawBuf.subarray(28);
+    const iv = rawBuf.subarray(0, 12);
+    const authTag = rawBuf.subarray(12, 28);
+    const ciphertext = rawBuf.subarray(28);
 
-        const decipher = crypto.createDecipheriv(
-          "aes-256-gcm",
-          getCipherKey(),
-          iv
-        );
-        decipher.setAuthTag(authTag);
-        const decrypted = Buffer.concat([
-          decipher.update(ciphertext),
-          decipher.final(),
-        ]).toString("utf8");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", getCipherKey(), iv);
+    decipher.setAuthTag(authTag);
+    const decrypted = Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ]).toString("utf8");
 
-        const parsed = JSON.parse(decrypted);
-        tokenUid = String(parsed.u || "");
-        tokenEmail = String(parsed.e || "");
-        expiresAt = Number(parsed.x || 0);
-        nonce = String(parsed.n || "");
-        signature = String(parsed.s || "");
-      } catch {
-        return { valid: false, reason: "Token de desafío inválido." };
-      }
-    } else {
-      return { valid: false, reason: "Token de desafío inválido." };
-    }
-
-    if (usedOtpTokens.has(nonce)) {
-      return {
-        valid: false,
-        reason: "Este código ya fue utilizado. Solicita uno nuevo.",
-      };
-    }
-
-    if (tokenUid !== uid || tokenEmail !== email.toLowerCase()) {
-      return {
-        valid: false,
-        reason: "El desafío no corresponde a la sesión actual.",
-      };
-    }
-
-    if (now > expiresAt) {
-      return {
-        valid: false,
-        reason: "El código de verificación ha expirado (máx. 5 min).",
-      };
-    }
-
-    const expectedPayload = `${uid}|${email.toLowerCase()}|${otpGuess.trim()}|${expiresAt}|${nonce}`;
-    const expectedSig = crypto
-      .createHmac("sha256", OTP_SECRET)
-      .update(expectedPayload)
-      .digest("hex");
-
-    const sigBufA = Buffer.from(signature, "hex");
-    const sigBufB = Buffer.from(expectedSig, "hex");
-
-    if (
-      sigBufA.length !== sigBufB.length ||
-      !crypto.timingSafeEqual(sigBufA, sigBufB)
-    ) {
-      return {
-        valid: false,
-        reason:
-          "El código de 6 dígitos es incorrecto. Verifica e intenta de nuevo.",
-      };
-    }
-
-    usedOtpTokens.set(nonce, expiresAt + 60_000);
-
-    const twoFactorProof = crypto
-      .createHmac("sha256", OTP_SECRET)
-      .update(`verified|${uid}|${nonce}|${now}`)
-      .digest("hex");
-
-    return { valid: true, twoFactorProof };
-  } catch {
+    const parsed = JSON.parse(decrypted);
     return {
-      valid: false,
-      reason: "No se pudo validar la firma criptográfica del código.",
+      uid: String(parsed.u || ""),
+      email: String(parsed.e || ""),
+      expiresAt: Number(parsed.x || 0),
+      nonce: String(parsed.n || ""),
+      signature: String(parsed.s || ""),
     };
+  } catch {
+    return null;
   }
 }
 
 // ============================================================================
-// PLANTILLAS HTML (DISEÑO CLÁSICO MINIMALISTA: CABECERA #111315 + CUERPO BLANCO)
+// PLANTILLAS HTML
 // ============================================================================
 
 function buildOtpEmailHtml(params: {
   recipientName: string;
   otpCode: string;
-  sandboxBannerHtml?: string;
 }): string {
   const safeName = escapeHtml(params.recipientName || "Titular");
   const safeOtp = escapeHtml(params.otpCode);
@@ -363,7 +524,6 @@ function buildOtpEmailHtml(params: {
       </head>
       <body style="margin:0;padding:0;background-color:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
         <div style="max-width:560px;margin:32px auto;background:#FFFFFF;border-radius:20px;overflow:hidden;border:1px solid #E5E7EB;">
-          ${params.sandboxBannerHtml || ""}
           <div style="background:#111315;padding:24px 32px;color:#FFFFFF;">
             <span style="display:inline-block;background:#E11D48;color:#FFFFFF;font-size:10px;font-weight:800;letter-spacing:0.15em;padding:4px 12px;border-radius:999px;text-transform:uppercase;">
               GLOBAL VISA CONSULTING
@@ -396,7 +556,6 @@ function buildOtpEmailHtml(params: {
 function buildPasswordResetEmailHtml(params: {
   email: string;
   resetUrl: string;
-  sandboxBannerHtml?: string;
 }): string {
   const safeEmail = escapeHtml(params.email);
   const safeUrl = escapeHtml(params.resetUrl);
@@ -411,7 +570,6 @@ function buildPasswordResetEmailHtml(params: {
       </head>
       <body style="margin:0;padding:0;background-color:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
         <div style="max-width:560px;margin:32px auto;background:#FFFFFF;border-radius:20px;overflow:hidden;border:1px solid #E5E7EB;">
-          ${params.sandboxBannerHtml || ""}
           <div style="background:#111315;padding:24px 32px;color:#FFFFFF;">
             <span style="display:inline-block;background:#E11D48;color:#FFFFFF;font-size:10px;font-weight:800;letter-spacing:0.15em;padding:4px 12px;border-radius:999px;text-transform:uppercase;">
               GLOBAL VISA CONSULTING
@@ -455,7 +613,6 @@ function buildTransactionalEmailHtml(params: {
   ctaUrl?: string;
   secondaryCtaLabel?: string;
   secondaryCtaUrl?: string;
-  sandboxBannerHtml?: string;
 }): string {
   const safeName = escapeHtml(params.recipientName || "Titular");
   const safeTitle = escapeHtml(params.title || "Actualización de Expediente");
@@ -471,7 +628,6 @@ function buildTransactionalEmailHtml(params: {
       </head>
       <body style="margin:0;padding:0;background-color:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
         <div style="max-width:560px;margin:32px auto;background:#FFFFFF;border-radius:20px;overflow:hidden;border:1px solid #E5E7EB;">
-          ${params.sandboxBannerHtml || ""}
           <div style="background:#111315;padding:24px 32px;color:#FFFFFF;">
             <span style="display:inline-block;background:#E11D48;color:#FFFFFF;font-size:10px;font-weight:800;letter-spacing:0.15em;padding:4px 12px;border-radius:999px;text-transform:uppercase;">
               GLOBAL VISA CONSULTING
@@ -515,10 +671,8 @@ async function sendViaResend(params: {
   to: string;
   subject: string;
   html: string;
-  buildHtmlWithBanner: (bannerHtml: string) => string;
-}) {
+}): Promise<{ delivered: boolean; mode: string }> {
   const apiKey = process.env.RESEND_API_KEY?.trim().replace(/^['"]|['"]$/g, "");
-
   const rawFrom = process.env.RESEND_FROM_EMAIL?.trim().replace(
     /^['"]|['"]$/g,
     ""
@@ -527,10 +681,6 @@ async function sendViaResend(params: {
     rawFrom && !rawFrom.includes("onboarding@resend.dev")
       ? rawFrom
       : "Global Visa Consulting <notificaciones@globalvisaconsult.com>";
-
-  const fallbackAdminEmail =
-    process.env.RESEND_FALLBACK_EMAIL?.trim().replace(/^['"]|['"]$/g, "") ||
-    "garayluis0331@gmail.com";
 
   if (!apiKey) {
     return { delivered: false, mode: "dev-no-api-key" };
@@ -554,54 +704,11 @@ async function sendViaResend(params: {
     return { delivered: true, mode: "production" };
   }
 
-  const errBody = await primaryRes.json().catch(() => ({}));
-  const resendReason =
-    errBody?.message || errBody?.error || `HTTP ${primaryRes.status}`;
-
-  if (
-    (primaryRes.status === 403 ||
-      primaryRes.status === 422 ||
-      primaryRes.status === 400) &&
-    fallbackAdminEmail &&
-    params.to.toLowerCase() !== fallbackAdminEmail.toLowerCase()
-  ) {
-    const bannerHtml = `
-      <div style="background:#FEF3C7;color:#92400E;padding:10px 24px;font-size:11px;font-weight:700;border-bottom:1px solid #FDE68A;">
-        MODO PRUEBA RESEND: Destinatario original (${escapeHtml(
-          params.to
-        )}). Motivo Resend (from: ${escapeHtml(fromEmail)}): ${escapeHtml(
-      String(resendReason)
-    )}
-      </div>`;
-
-    const retryRes = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        from: "Global Visa Consulting <onboarding@resend.dev>",
-        to: [fallbackAdminEmail],
-        subject: `[Copia Sandbox para ${params.to}] ${params.subject}`,
-        html: params.buildHtmlWithBanner(bannerHtml),
-      }),
-    });
-
-    if (retryRes.ok) {
-      return { delivered: true, mode: "sandbox-fallback" };
-    }
-  }
-
-  return {
-    delivered: false,
-    mode: "error",
-    error: String(resendReason),
-  };
+  return { delivered: false, mode: "error" };
 }
 
 // ============================================================================
-// CONTRATO DE ACCIONES PERMITIDAS (RETROCOMPATIBLE + ZERO-TRUST)
+// CONTRATO DE ACCIONES PERMITIDAS (ZERO-TRUST)
 // ============================================================================
 const ALLOWED_OTP_REQUEST_ACTIONS = new Set([
   "send_otp",
@@ -610,27 +717,20 @@ const ALLOWED_OTP_REQUEST_ACTIONS = new Set([
   "request_otp",
 ]);
 
-const ALLOWED_OTP_VERIFY_ACTIONS = new Set([
-  "verify_otp",
-  "verify_2fa_otp",
-]);
+const ALLOWED_OTP_VERIFY_ACTIONS = new Set(["verify_otp", "verify_2fa_otp"]);
 
 export async function POST(req: Request) {
   try {
     const body = await req.json();
 
-    const rawAction = String(
-      body?.action || body?.mode || "send_notification"
-    )
+    const rawAction = String(body?.action || body?.mode || "send_notification")
       .trim()
       .toLowerCase();
 
-    const action =
-      rawAction === "send_email" ? "send_notification" : rawAction;
+    const action = rawAction === "send_email" ? "send_notification" : rawAction;
+    const clientIp = getClientIp(req);
 
-    const reqOrigin = new URL(req.url).origin;
-
-    // 0. RESTABLECIMIENTO / ACTIVACIÓN DE CONTRASEÑA VÍA RESEND + GOOGLE IDENTITY TOOLKIT REST
+    // 0. RESTABLECIMIENTO / ACTIVACIÓN DE CONTRASEÑA
     if (action === "send_password_reset") {
       const targetEmail = String(body?.email || body?.to || "")
         .trim()
@@ -643,12 +743,12 @@ export async function POST(req: Request) {
         );
       }
 
-      if (!checkRateLimit(`pwd_reset:${targetEmail}`, 4, 60_000)) {
+      if (
+        !checkRateLimit(`pwd_reset_email:${targetEmail}`, 4, 60_000) ||
+        !checkRateLimit(`pwd_reset_ip:${clientIp}`, 10, 60_000)
+      ) {
         return NextResponse.json(
-          {
-            ok: false,
-            error: "Demasiados intentos. Espera un minuto.",
-          },
+          { ok: false, error: "Demasiados intentos. Espera un minuto." },
           { status: 429 }
         );
       }
@@ -675,14 +775,8 @@ export async function POST(req: Request) {
         const parsedFirebaseUrl = new URL(firebaseResetLink);
         const oobCode = parsedFirebaseUrl.searchParams.get("oobCode") || "";
 
-        const originHeader = req.headers.get("origin");
-        const baseAppUrl = (
-          process.env.NEXT_PUBLIC_APP_URL ||
-          originHeader ||
-          reqOrigin ||
-          "https://globalvisaconsult.com"
-        ).replace(/\/$/, "");
-
+        // Nunca usar cabecera Origin del cliente para construir URLs de reset
+        const baseAppUrl = getTrustedBaseAppUrl();
         const customResetUrl = `${baseAppUrl}/reset-password?mode=resetPassword&oobCode=${encodeURIComponent(
           oobCode
         )}`;
@@ -694,18 +788,7 @@ export async function POST(req: Request) {
           resetUrl: customResetUrl,
         });
 
-        await sendViaResend({
-          to: targetEmail,
-          subject,
-          html,
-          buildHtmlWithBanner: (bannerHtml) =>
-            buildPasswordResetEmailHtml({
-              email: targetEmail,
-              resetUrl: customResetUrl,
-              sandboxBannerHtml: bannerHtml,
-            }),
-        });
-
+        await sendViaResend({ to: targetEmail, subject, html });
         return NextResponse.json({ ok: true });
       } catch {
         return NextResponse.json({ ok: true });
@@ -713,7 +796,7 @@ export async function POST(req: Request) {
     }
 
     // =========================================================================
-    // RUTAS AUTENTICADAS (EXIGEN FIREBASE ID TOKEN VÁLIDO)
+    // RUTAS AUTENTICADAS (EXIGEN FIREBASE ID TOKEN VÁLIDO Y CUENTA ACTIVA)
     // =========================================================================
     const authHeader = req.headers.get("authorization") || "";
     const idToken = authHeader.startsWith("Bearer ")
@@ -728,7 +811,10 @@ export async function POST(req: Request) {
       );
     }
 
-    if (!checkRateLimit(`${verifiedCaller.uid}:${action}`, 12, 60_000)) {
+    if (
+      !checkRateLimit(`${verifiedCaller.uid}:${action}`, 12, 60_000) ||
+      !checkRateLimit(`ip:${clientIp}:${action}`, 30, 60_000)
+    ) {
       return NextResponse.json(
         {
           ok: false,
@@ -739,7 +825,60 @@ export async function POST(req: Request) {
       );
     }
 
-    // 1. VERIFICAR CÓDIGO 2FA OTP SERVER-SIDE
+    // 1. CONFIRMAR SESIÓN FEDERADA DE GOOGLE OAUTH (SELLADO 2FA SERVER-SIDE)
+    if (action === "confirm_google_session") {
+      if (verifiedCaller.signInProvider !== "google.com") {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: "La sesión actual no proviene de Google OAuth.",
+          },
+          { status: 403 }
+        );
+      }
+
+      const userState = await getUserSecurityState(verifiedCaller.uid);
+      if (!userState.exists) {
+        return NextResponse.json(
+          { ok: false, error: "Perfil de usuario aún no provisionado." },
+          { status: 403 }
+        );
+      }
+
+      const nonce = crypto.randomBytes(12).toString("hex");
+      const twoFactorProof = crypto
+        .createHmac("sha256", getOtpSecret())
+        .update(`google|${verifiedCaller.uid}|${nonce}|${Date.now()}`)
+        .digest("hex");
+
+      const stamped = await stampServerTwoFactor(
+        verifiedCaller.uid,
+        twoFactorProof
+      );
+      if (!stamped) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: "No se pudo sellar la sesión criptográfica en el servidor.",
+          },
+          { status: 500 }
+        );
+      }
+
+      return NextResponse.json({
+        ok: true,
+        verified: true,
+        twoFactorProof,
+      });
+    }
+
+    // 2. REVOCAR SELLO 2FA EN SERVIDOR (AL INICIAR LOGIN CON CONTRASEÑA O CERRAR SESIÓN)
+    if (action === "revoke_2fa_session") {
+      await revokeServerTwoFactor(verifiedCaller.uid);
+      return NextResponse.json({ ok: true });
+    }
+
+    // 3. VERIFICAR CÓDIGO 2FA OTP SERVER-SIDE + SELLADO EN FIRESTORE
     if (ALLOWED_OTP_VERIFY_ACTIONS.has(action)) {
       const otpGuess = String(
         body?.otpGuess || body?.code || body?.otp || ""
@@ -748,33 +887,156 @@ export async function POST(req: Request) {
         body?.otpChallengeToken || body?.challengeToken || body?.token || ""
       );
 
-      const check = verifySignedOtpToken(
-        otpChallengeToken,
-        verifiedCaller.uid,
-        verifiedCaller.email,
-        otpGuess
-      );
+      if (!otpChallengeToken || otpGuess.length !== 6) {
+        return NextResponse.json(
+          {
+            ok: false,
+            verified: false,
+            error: "Formato de código o token de desafío inválido.",
+          },
+          { status: 400 }
+        );
+      }
 
-      if (!check.valid) {
+      const decoded = decryptOtpToken(otpChallengeToken);
+      if (!decoded) {
+        return NextResponse.json(
+          {
+            ok: false,
+            verified: false,
+            error: "Token de desafío inválido.",
+          },
+          { status: 400 }
+        );
+      }
+
+      if (
+        decoded.uid !== verifiedCaller.uid ||
+        decoded.email !== verifiedCaller.email.toLowerCase()
+      ) {
+        return NextResponse.json(
+          {
+            ok: false,
+            verified: false,
+            error: "El desafío no corresponde a la sesión actual.",
+          },
+          { status: 403 }
+        );
+      }
+
+      const now = Date.now();
+      if (now > decoded.expiresAt) {
+        return NextResponse.json(
+          {
+            ok: false,
+            verified: false,
+            error: "El código de verificación ha expirado (máx. 5 min).",
+          },
+          { status: 400 }
+        );
+      }
+
+      // Control anti-replay y anti-fuerza bruta persistido en Firestore (serverless-safe)
+      const nonceState = await getOtpNonceRecord(decoded.nonce);
+      if (nonceState?.used) {
+        return NextResponse.json(
+          {
+            ok: false,
+            verified: false,
+            error: "Este código ya fue utilizado. Solicita uno nuevo.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const currentAttempts = nonceState?.attempts || 0;
+      if (currentAttempts >= MAX_OTP_ATTEMPTS) {
         return NextResponse.json(
           {
             ok: false,
             verified: false,
             error:
-              check.reason || "Código de verificación inválido o expirado.",
+              "Código invalidado tras 5 intentos fallidos. Solicita un nuevo código.",
           },
-          { status: 400 }
+          { status: 429 }
+        );
+      }
+
+      const expectedPayload = `${verifiedCaller.uid}|${verifiedCaller.email.toLowerCase()}|${otpGuess}|${decoded.expiresAt}|${decoded.nonce}`;
+      const expectedSig = crypto
+        .createHmac("sha256", getOtpSecret())
+        .update(expectedPayload)
+        .digest("hex");
+
+      const sigBufA = Buffer.from(decoded.signature, "hex");
+      const sigBufB = Buffer.from(expectedSig, "hex");
+      const isMatch =
+        sigBufA.length === sigBufB.length &&
+        crypto.timingSafeEqual(sigBufA, sigBufB);
+
+      if (!isMatch) {
+        const nextAttempts = currentAttempts + 1;
+        await upsertOtpNonceRecord({
+          nonce: decoded.nonce,
+          uid: verifiedCaller.uid,
+          used: nextAttempts >= MAX_OTP_ATTEMPTS,
+          attempts: nextAttempts,
+          expiresAtMs: decoded.expiresAt + 60_000,
+        });
+
+        const remaining = Math.max(0, MAX_OTP_ATTEMPTS - nextAttempts);
+        return NextResponse.json(
+          {
+            ok: false,
+            verified: false,
+            error:
+              remaining > 0
+                ? `El código de 6 dígitos es incorrecto (${remaining} intento${
+                    remaining === 1 ? "" : "s"
+                  } restante${remaining === 1 ? "" : "s"}).`
+                : "Código invalidado tras 5 intentos fallidos. Solicita un nuevo código.",
+          },
+          { status: remaining > 0 ? 400 : 429 }
+        );
+      }
+
+      // Código válido: marcar nonce como consumido y sellar 2FA en Firestore desde el servidor
+      await upsertOtpNonceRecord({
+        nonce: decoded.nonce,
+        uid: verifiedCaller.uid,
+        used: true,
+        attempts: currentAttempts + 1,
+        expiresAtMs: decoded.expiresAt + 60_000,
+      });
+
+      const twoFactorProof = crypto
+        .createHmac("sha256", getOtpSecret())
+        .update(`verified|${verifiedCaller.uid}|${decoded.nonce}|${now}`)
+        .digest("hex");
+
+      const stamped = await stampServerTwoFactor(
+        verifiedCaller.uid,
+        twoFactorProof
+      );
+      if (!stamped) {
+        return NextResponse.json(
+          {
+            ok: false,
+            verified: false,
+            error: "No se pudo confirmar la sesión 2FA en el servidor.",
+          },
+          { status: 500 }
         );
       }
 
       return NextResponse.json({
         ok: true,
         verified: true,
-        twoFactorProof: check.twoFactorProof,
+        twoFactorProof,
       });
     }
 
-    // 2. GENERAR Y ENVIAR DESAFÍO 2FA OTP SERVER-SIDE (RESPUESTA MÍNIMA Y OPACA)
+    // 4. GENERAR Y ENVIAR DESAFÍO 2FA OTP SERVER-SIDE
     if (ALLOWED_OTP_REQUEST_ACTIONS.has(action)) {
       const recipientName = String(
         body?.clientName ||
@@ -784,44 +1046,58 @@ export async function POST(req: Request) {
           "Titular"
       ).slice(0, 80);
 
-      const otpCode = String(crypto.randomInt(100000, 999999));
+      // Revoca cualquier sello 2FA previo hasta completar el nuevo desafío
+      await revokeServerTwoFactor(verifiedCaller.uid);
 
-      const { token: otpChallengeToken } = createSignedOtpToken(
-        verifiedCaller.uid,
-        verifiedCaller.email,
-        otpCode
-      );
+      const otpCode = String(crypto.randomInt(100000, 1000000));
+      const { token: otpChallengeToken, nonce, expiresAt } =
+        createSignedOtpToken(verifiedCaller.uid, verifiedCaller.email, otpCode);
+
+      await upsertOtpNonceRecord({
+        nonce,
+        uid: verifiedCaller.uid,
+        used: false,
+        attempts: 0,
+        expiresAtMs: expiresAt + 60_000,
+      });
 
       const subject = `Código de acceso: ${otpCode} — Global Visa Consulting`;
       const html = buildOtpEmailHtml({ recipientName, otpCode });
 
-      await sendViaResend({
-        to: verifiedCaller.email,
-        subject,
-        html,
-        buildHtmlWithBanner: (bannerHtml) =>
-          buildOtpEmailHtml({
-            recipientName,
-            otpCode,
-            sandboxBannerHtml: bannerHtml,
-          }),
-      });
+      await sendViaResend({ to: verifiedCaller.email, subject, html });
 
       const responsePayload: Record<string, unknown> = {
         ok: true,
         otpChallengeToken,
       };
 
-      if (!process.env.RESEND_API_KEY) {
+      if (!IS_PROD && !process.env.RESEND_API_KEY) {
         responsePayload.devOtpPreview = otpCode;
       }
 
       return NextResponse.json(responsePayload);
     }
 
-    // 3. NOTIFICACIÓN TRANSACCIONAL (RESPUESTA MÍNIMA)
+    // 5. NOTIFICACIÓN TRANSACCIONAL (EXCLUSIVA PARA STAFF CON 2FA VERIFICADO)
     if (action === "send_notification") {
-      const to = String(body?.to || verifiedCaller.email || "")
+      const callerState = await getUserSecurityState(verifiedCaller.uid);
+      const isAuthorizedStaff =
+        callerState.exists &&
+        (callerState.role === "admin" || callerState.role === "advisor") &&
+        callerState.twoFactorValid;
+
+      if (!isAuthorizedStaff) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              "Acceso denegado. Solo personal autorizado con 2FA activo puede despachar correos transaccionales.",
+          },
+          { status: 403 }
+        );
+      }
+
+      const to = String(body?.to || "")
         .trim()
         .toLowerCase();
       const recipientName = String(
@@ -834,9 +1110,7 @@ export async function POST(req: Request) {
       const subject = String(
         body?.subject || "Notificación — Global Visa Consulting"
       ).slice(0, 140);
-      const title = String(
-        body?.title || "Actualización de Expediente"
-      )
+      const title = String(body?.title || "Actualización de Expediente")
         .trim()
         .slice(0, 140);
       const message = String(
@@ -861,11 +1135,11 @@ export async function POST(req: Request) {
       const ctaLabel = body?.ctaLabel
         ? String(body.ctaLabel).slice(0, 60)
         : undefined;
-      const ctaUrl = sanitizeCtaUrl(body?.ctaUrl, reqOrigin);
+      const ctaUrl = sanitizeCtaUrl(body?.ctaUrl);
       const secondaryCtaLabel = body?.secondaryCtaLabel
         ? String(body.secondaryCtaLabel).slice(0, 60)
         : undefined;
-      const secondaryCtaUrl = sanitizeCtaUrl(body?.secondaryCtaUrl, reqOrigin);
+      const secondaryCtaUrl = sanitizeCtaUrl(body?.secondaryCtaUrl);
 
       const html = buildTransactionalEmailHtml({
         recipientName,
@@ -877,22 +1151,7 @@ export async function POST(req: Request) {
         secondaryCtaUrl,
       });
 
-      const sendResult = await sendViaResend({
-        to,
-        subject,
-        html,
-        buildHtmlWithBanner: (bannerHtml) =>
-          buildTransactionalEmailHtml({
-            recipientName,
-            title,
-            message,
-            ctaLabel,
-            ctaUrl,
-            secondaryCtaLabel,
-            secondaryCtaUrl,
-            sandboxBannerHtml: bannerHtml,
-          }),
-      });
+      const sendResult = await sendViaResend({ to, subject, html });
 
       return NextResponse.json({
         ok: sendResult.delivered,
@@ -900,14 +1159,13 @@ export async function POST(req: Request) {
     }
 
     return NextResponse.json(
-      { ok: false, error: `Acción no reconocida por el servidor: ${action}` },
+      { ok: false, error: "Acción no reconocida por el servidor." },
       { status: 400 }
     );
-  } catch (err: unknown) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : "Error interno procesando la notificación.";
-    return NextResponse.json({ ok: false, error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: "Error interno procesando la solicitud." },
+      { status: 500 }
+    );
   }
 }

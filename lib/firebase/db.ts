@@ -462,7 +462,6 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
   const coApplicants = normalizeToArray<CoApplicantItem>(app.coApplicants);
   const meetings = normalizeToArray<any>(app.meetings);
 
-  // Recopilar documentos de todos los integrantes del expediente (titular + acompañantes)
   const titularDocs = normalizeToArray<any>(app.documents);
   const allDocs: any[] = [...titularDocs];
   coApplicants.forEach((co) => {
@@ -487,7 +486,6 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
     (d) => d?.status === "verified" || d?.status === "approved"
   ).length;
 
-  // Avance de formulario promediado entre todos los integrantes (retrocompatible con titular único)
   const titularFilled = countFilledFormFields(app.formData);
   let totalFilledCount = titularFilled;
   const memberRatios: number[] = [Math.min(1, titularFilled / 8)];
@@ -562,7 +560,45 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
   };
 }
 
-export async function initializeUserAndApplication(
+/**
+ * Paso 1 (pre-2FA): Crea únicamente el perfil base users/{uid} sin tocar campos 2FA.
+ */
+export async function ensureUserProfileInitialized(
+  uid: string,
+  email: string,
+  fullName: string,
+  destination: DestinationCountry = "USA",
+  role: UserRole = "client",
+  planTier: PlanTier = "Priority Pro",
+  addOns: AddOnType[] = []
+): Promise<void> {
+  const userRef = doc(db, "users", uid);
+  const userSnap = await getDoc(userRef);
+  if (userSnap.exists()) return;
+
+  const now = new Date().toISOString();
+  const cleanName = formatDisplayName(fullName) || "Titular Autorizado";
+  const cleanAddOns = Array.isArray(addOns) ? addOns : [];
+
+  const newProfile: UserProfile = {
+    uid,
+    email: email.toLowerCase(),
+    fullName: cleanName,
+    role,
+    destination,
+    planTier,
+    addOns: cleanAddOns,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await setDoc(userRef, newProfile);
+}
+
+/**
+ * Paso 2 (post-2FA): Crea applications/{uid} solo cuando isTwoFactorCleared() ya es válido.
+ */
+export async function ensureApplicationInitialized(
   uid: string,
   email: string,
   fullName: string,
@@ -572,8 +608,9 @@ export async function initializeUserAndApplication(
   addOns: AddOnType[] = [],
   preApprovedCoApplicants: PreApprovedCoApplicant[] = []
 ): Promise<void> {
-  const userRef = doc(db, "users", uid);
   const appRef = doc(db, "applications", uid);
+  const appSnap = await getDoc(appRef);
+  if (appSnap.exists()) return;
 
   const now = new Date().toISOString();
   const cleanName = formatDisplayName(fullName) || "Titular Autorizado";
@@ -590,107 +627,119 @@ export async function initializeUserAndApplication(
       )
     : [];
 
-  const userSnap = await getDoc(userRef);
-  if (!userSnap.exists()) {
-    const newProfile: UserProfile = {
-      uid,
-      email: email.toLowerCase(),
+  const addOnSummary =
+    cleanAddOns.length > 0
+      ? ` + Add-ons: ${cleanAddOns.map(getAddOnLabel).join(", ")}`
+      : "";
+
+  const groupSummary =
+    initializedCoApplicants.length > 0
+      ? ` • Grupo de ${initializedCoApplicants.length + 1} integrantes`
+      : "";
+
+  const initialAudit = buildAuditLogEntry(
+    "Provisionamiento de Expediente",
+    `Expediente inicializado para jurisdicción ${destination} (${planTier}${addOnSummary}${groupSummary}).`,
+    cleanName,
+    role
+  );
+
+  const welcomeNotif: AppNotification = {
+    id: `notif_welcome_${Date.now()}`,
+    recipientId: uid,
+    title: isRescheduleOnly
+      ? "Monitoreo de Adelanto de Cita Activado"
+      : "Expediente Consular Activado",
+    message: isRescheduleOnly
+      ? "Bienvenido a Global Visa Consulting. Tu radar de monitoreo para adelanto de cita en EE. UU. ya está activo."
+      : initializedCoApplicants.length > 0
+      ? `Bienvenido a Global Visa Consulting. Tu expediente grupal (${
+          initializedCoApplicants.length + 1
+        } integrantes) para ${
+          destination === "JAPAN" ? "Japón" : "Estados Unidos"
+        } está listo.`
+      : `Bienvenido a Global Visa Consulting. Tu portal seguro para ${
+          destination === "JAPAN" ? "Japón" : "Estados Unidos"
+        } está listo.`,
+    link: "/dashboard",
+    read: false,
+    createdAt: now,
+  };
+
+  const newApp: VisaApplication = {
+    id: uid,
+    userId: uid,
+    clientName: cleanName,
+    clientEmail: email.toLowerCase(),
+    destination,
+    visaType: isRescheduleOnly
+      ? "Adelanto de Cita Consular — EE. UU. (B1/B2)"
+      : destination === "JAPAN"
+      ? "Visa Turismo / Estancia Corta — Japón"
+      : "Visa B1/B2 Turismo y Negocios — EE. UU.",
+    planTier,
+    addOns: cleanAddOns,
+    ...(initializedCoApplicants.length > 0
+      ? { coApplicants: initializedCoApplicants }
+      : {}),
+    ...(includesReschedule
+      ? {
+          rescheduleTracking: {
+            status: "validating",
+            updatedAt: now,
+          },
+        }
+      : {}),
+    status: "onboarding",
+    currentStep: 1,
+    progressPercentage: isRescheduleOnly ? 25 : 15,
+    consularAttempt: 1,
+    formData: {
       fullName: cleanName,
-      role,
-      destination,
-      planTier,
-      addOns: cleanAddOns,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await setDoc(userRef, newProfile);
-  }
+    },
+    documents: isRescheduleOnly
+      ? []
+      : getDefaultDocumentsByDestination(destination),
+    officialDeliverables: [],
+    meetings: [],
+    auditLogs: [initialAudit],
+    notifications: [welcomeNotif],
+    createdAt: now,
+    updatedAt: now,
+  };
 
-  const appSnap = await getDoc(appRef);
-  if (!appSnap.exists()) {
-    const addOnSummary =
-      cleanAddOns.length > 0
-        ? ` + Add-ons: ${cleanAddOns.map(getAddOnLabel).join(", ")}`
-        : "";
+  await setDoc(appRef, newApp);
+}
 
-    const groupSummary =
-      initializedCoApplicants.length > 0
-        ? ` • Grupo de ${initializedCoApplicants.length + 1} integrantes`
-        : "";
-
-    const initialAudit = buildAuditLogEntry(
-      "Provisionamiento de Expediente",
-      `Expediente inicializado para jurisdicción ${destination} (${planTier}${addOnSummary}${groupSummary}).`,
-      cleanName,
-      role
-    );
-
-    const welcomeNotif: AppNotification = {
-      id: `notif_welcome_${Date.now()}`,
-      recipientId: uid,
-      title: isRescheduleOnly
-        ? "Monitoreo de Adelanto de Cita Activado"
-        : "Expediente Consular Activado",
-      message: isRescheduleOnly
-        ? "Bienvenido a Global Visa Consulting. Tu radar de monitoreo para adelanto de cita en EE. UU. ya está activo."
-        : initializedCoApplicants.length > 0
-        ? `Bienvenido a Global Visa Consulting. Tu expediente grupal (${
-            initializedCoApplicants.length + 1
-          } integrantes) para ${
-            destination === "JAPAN" ? "Japón" : "Estados Unidos"
-          } está listo.`
-        : `Bienvenido a Global Visa Consulting. Tu portal seguro para ${
-            destination === "JAPAN" ? "Japón" : "Estados Unidos"
-          } está listo.`,
-      link: "/dashboard",
-      read: false,
-      createdAt: now,
-    };
-
-    const newApp: VisaApplication = {
-      id: uid,
-      userId: uid,
-      clientName: cleanName,
-      clientEmail: email.toLowerCase(),
-      destination,
-      visaType: isRescheduleOnly
-        ? "Adelanto de Cita Consular — EE. UU. (B1/B2)"
-        : destination === "JAPAN"
-        ? "Visa Turismo / Estancia Corta — Japón"
-        : "Visa B1/B2 Turismo y Negocios — EE. UU.",
-      planTier,
-      addOns: cleanAddOns,
-      ...(initializedCoApplicants.length > 0
-        ? { coApplicants: initializedCoApplicants }
-        : {}),
-      ...(includesReschedule
-        ? {
-            rescheduleTracking: {
-              status: "validating",
-              updatedAt: now,
-            },
-          }
-        : {}),
-      status: "onboarding",
-      currentStep: 1,
-      progressPercentage: isRescheduleOnly ? 25 : 15,
-      consularAttempt: 1,
-      formData: {
-        fullName: cleanName,
-      },
-      documents: isRescheduleOnly
-        ? []
-        : getDefaultDocumentsByDestination(destination),
-      officialDeliverables: [],
-      meetings: [],
-      auditLogs: [initialAudit],
-      notifications: [welcomeNotif],
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    await setDoc(appRef, newApp);
-  }
+export async function initializeUserAndApplication(
+  uid: string,
+  email: string,
+  fullName: string,
+  destination: DestinationCountry = "USA",
+  role: UserRole = "client",
+  planTier: PlanTier = "Priority Pro",
+  addOns: AddOnType[] = [],
+  preApprovedCoApplicants: PreApprovedCoApplicant[] = []
+): Promise<void> {
+  await ensureUserProfileInitialized(
+    uid,
+    email,
+    fullName,
+    destination,
+    role,
+    planTier,
+    addOns
+  );
+  await ensureApplicationInitialized(
+    uid,
+    email,
+    fullName,
+    destination,
+    role,
+    planTier,
+    addOns,
+    preApprovedCoApplicants
+  );
 }
 
 export async function sendInternalNotification(
@@ -700,6 +749,8 @@ export async function sendInternalNotification(
   link: string = "/dashboard"
 ): Promise<void> {
   try {
+    const safeLink =
+      link && link.startsWith("/dashboard") ? link : "/dashboard";
     const notifId = `notif_${Date.now()}_${Math.random()
       .toString(36)
       .substring(2, 6)}`;
@@ -708,7 +759,7 @@ export async function sendInternalNotification(
       recipientId: recipientUid,
       title,
       message,
-      link,
+      link: safeLink,
       read: false,
       createdAt: new Date().toISOString(),
     };
@@ -717,18 +768,20 @@ export async function sendInternalNotification(
       await setDoc(doc(db, "notifications", notifId), newNotif);
     } catch {}
 
-    if (recipientUid !== "STAFF") {
-      const appRef = doc(db, "applications", recipientUid);
-      const snap = await getDoc(appRef);
-      if (snap.exists()) {
-        const appData = snap.data() as VisaApplication;
-        const currentList = normalizeToArray<AppNotification>(
-          appData.notifications
-        );
-        await updateDoc(appRef, {
-          notifications: [newNotif, ...currentList].slice(0, 25),
-        });
-      }
+    if (recipientUid !== "STAFF" && auth.currentUser?.uid !== recipientUid) {
+      try {
+        const appRef = doc(db, "applications", recipientUid);
+        const snap = await getDoc(appRef);
+        if (snap.exists()) {
+          const appData = snap.data() as VisaApplication;
+          const currentList = normalizeToArray<AppNotification>(
+            appData.notifications
+          );
+          await updateDoc(appRef, {
+            notifications: [newNotif, ...currentList].slice(0, 25),
+          });
+        }
+      } catch {}
     }
   } catch {}
 }
@@ -745,6 +798,10 @@ export async function recordSystemLog(params: {
   metadata?: string;
 }): Promise<void> {
   try {
+    // Las reglas Zero-Trust solo admiten logs de sesiones autenticadas vinculadas al propio email
+    const currentEmail = auth.currentUser?.email?.trim().toLowerCase();
+    if (!currentEmail) return;
+
     const logId = `syslog_${Date.now()}_${Math.random()
       .toString(36)
       .substring(2, 7)}`;
@@ -754,11 +811,11 @@ export async function recordSystemLog(params: {
       category: params.category,
       eventType: (params.eventType || "Evento").slice(0, 115),
       outcome: params.outcome,
-      actorEmail: (params.actorEmail || "desconocido").toLowerCase(),
+      actorEmail: currentEmail,
       actorName: params.actorName
         ? formatDisplayName(params.actorName)
-        : params.actorEmail || "Usuario",
-      actorRole: params.actorRole || "anonymous",
+        : currentEmail,
+      actorRole: params.actorRole || "client",
       targetResource: (params.targetResource || "Sistema Global").slice(0, 120),
       details: (params.details || "").slice(0, 580),
       ...(params.metadata ? { metadata: params.metadata.slice(0, 300) } : {}),
@@ -827,7 +884,7 @@ export async function sendTransactionalEmail(params: {
     const appOrigin =
       typeof window !== "undefined"
         ? window.location.origin
-        : "http://localhost:3000";
+        : "https://globalvisaconsult.com";
 
     const headers = await getBearerAuthHeaders();
     let ok = false;
@@ -860,7 +917,7 @@ export async function sendTransactionalEmail(params: {
       category: "CASE_TRACEABILITY",
       eventType: `Correo Transaccional: ${params.title}`,
       outcome: ok ? "SUCCESS" : "WARNING",
-      actorEmail: params.actorEmail || "sistema@globalvisa.com",
+      actorEmail: params.actorEmail || auth.currentUser?.email || "",
       actorName: params.actorName || "Motor Transaccional",
       actorRole: params.actorRole || "admin",
       targetResource: params.to,
@@ -950,7 +1007,7 @@ export async function verifyServerTwoFactorOtp(params: {
     });
 
     const data = await res.json();
-    if (!res.ok || !data.verified) {
+    if (!res.ok || !data.verified || !data.twoFactorProof) {
       return {
         ok: false,
         error: data.error || "Código de verificación inválido o expirado.",
@@ -967,4 +1024,52 @@ export async function verifyServerTwoFactorOtp(params: {
       error: "Error de red verificando el segundo factor.",
     };
   }
+}
+
+export async function confirmServerGoogleSession(): Promise<{
+  ok: boolean;
+  twoFactorProof?: string;
+  error?: string;
+}> {
+  try {
+    const headers = await getBearerAuthHeaders();
+    const res = await fetch("/api/notifications/email", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "confirm_google_session",
+      }),
+    });
+
+    const data = await res.json();
+    if (!res.ok || !data.verified || !data.twoFactorProof) {
+      return {
+        ok: false,
+        error: data.error || "No se pudo confirmar la sesión de Google.",
+      };
+    }
+
+    return {
+      ok: true,
+      twoFactorProof: data.twoFactorProof,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: "Error de red confirmando la sesión segura.",
+    };
+  }
+}
+
+export async function revokeServerTwoFactorSession(): Promise<void> {
+  try {
+    const headers = await getBearerAuthHeaders();
+    await fetch("/api/notifications/email", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "revoke_2fa_session",
+      }),
+    });
+  } catch {}
 }

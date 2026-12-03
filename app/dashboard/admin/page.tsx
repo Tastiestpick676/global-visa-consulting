@@ -14,6 +14,9 @@ import {
   collection,
   doc,
   getDocs,
+  limit,
+  orderBy,
+  query,
   setDoc,
   deleteDoc,
   updateDoc,
@@ -101,6 +104,17 @@ function renderAddOnIcon(
   ) : (
     <Video className={className} />
   );
+}
+
+/**
+ * Protege las celdas CSV contra inyección de fórmulas en Excel / Google Sheets (F-09).
+ */
+function sanitizeCsvCell(raw: unknown): string {
+  const normalized = String(raw ?? "").replace(/\r?\n/g, " ");
+  const safe = /^[=+\-@\t\r]/.test(normalized)
+    ? `'${normalized}`
+    : normalized;
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 function AdminDashboardContent() {
@@ -324,7 +338,13 @@ function AdminDashboardContent() {
       const seenIds = new Set<string>();
 
       try {
-        const sysLogsSnap = await getDocs(collection(db, "system_logs"));
+        // Limite estricto de lectura sobre system_logs para control de cuota y rendimiento (F-03)
+        const sysLogsQuery = query(
+          collection(db, "system_logs"),
+          orderBy("timestamp", "desc"),
+          limit(200)
+        );
+        const sysLogsSnap = await getDocs(sysLogsQuery);
         sysLogsSnap.forEach((d) => {
           const item = d.data() as SystemLogEntry;
           unifiedLogs.push(item);
@@ -515,7 +535,8 @@ function AdminDashboardContent() {
           return;
         }
         const safeName = resFile.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-        savedStoragePath = `consular_blog/${Date.now()}_${safeName}`;
+        // Ruta alineada con storage.rules (/consular_resources/...) (F-17)
+        savedStoragePath = `consular_resources/${Date.now()}_${safeName}`;
         const fileRef = ref(storage, savedStoragePath);
         await uploadBytes(fileRef, resFile);
         finalUrl = await getDownloadURL(fileRef);
@@ -775,25 +796,30 @@ function AdminDashboardContent() {
       "Rol",
       "Expediente / Objetivo",
       "Detalle",
-    ];
+    ].map(sanitizeCsvCell);
+
     const rows = logsToExport.map((l) => [
-      new Date(l.timestamp).toLocaleString("es-CO"),
-      l.category,
-      `"${(l.eventType || "").replace(/"/g, '""')}"`,
-      l.outcome,
-      `"${(l.actorName || l.actorEmail || "").replace(/"/g, '""')}"`,
-      l.actorRole,
-      `"${(l.targetResource || "").replace(/"/g, '""')}"`,
-      `"${(l.details || "").replace(/"/g, '""')}"`,
+      sanitizeCsvCell(new Date(l.timestamp).toLocaleString("es-CO")),
+      sanitizeCsvCell(l.category),
+      sanitizeCsvCell(l.eventType || ""),
+      sanitizeCsvCell(l.outcome),
+      sanitizeCsvCell(l.actorName || l.actorEmail || ""),
+      sanitizeCsvCell(l.actorRole),
+      sanitizeCsvCell(l.targetResource || ""),
+      sanitizeCsvCell(l.details || ""),
     ]);
 
-    const csvContent =
-      "data:text/csv;charset=utf-8," +
-      [headers.join(","), ...rows.map((e) => e.join(","))].join("\n");
+    const csvBody = [
+      headers.join(","),
+      ...rows.map((row) => row.join(",")),
+    ].join("\r\n");
 
-    const encodedUri = encodeURI(csvContent);
+    const blob = new Blob(["\uFEFF" + csvBody], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
+    link.setAttribute("href", url);
     link.setAttribute(
       "download",
       `GVC_Audit_Logs_${new Date().toISOString().slice(0, 10)}.csv`
@@ -801,6 +827,7 @@ function AdminDashboardContent() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   if (!isStaff) {
