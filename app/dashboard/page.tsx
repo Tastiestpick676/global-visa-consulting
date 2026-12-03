@@ -9,14 +9,17 @@ import { db } from "@/lib/firebase/config";
 import { collection, doc, getDoc, getDocs, updateDoc } from "firebase/firestore";
 import {
   calculateApplicationMetrics,
+  countFilledFormFields,
   formatDisplayName,
   getAddOnLabel,
+  getDefaultDocumentsByDestination,
+  getDefaultDocumentsForApplicant,
   hasConsularRoomFeature,
   hasRescheduleFeature,
   isRescheduleOnlyPlan,
 } from "@/lib/firebase/db";
 import { getWhatsAppUrl } from "@/lib/constants";
-import { UserProfile } from "@/types/visa";
+import { CoApplicantItem, UserProfile, VaultDocumentItem } from "@/types/visa";
 import {
   FileText,
   FolderLock,
@@ -36,6 +39,7 @@ import {
   FileCheck2,
   Save,
   Radio,
+  Users,
 } from "lucide-react";
 
 export default function ClientDashboardHomePage() {
@@ -50,6 +54,14 @@ export default function ClientDashboardHomePage() {
     : Array.isArray(profile?.addOns)
     ? profile.addOns
     : [];
+
+  const coApplicants: CoApplicantItem[] = Array.isArray(
+    application?.coApplicants
+  )
+    ? application.coApplicants
+    : [];
+  const totalGroupMembers = coApplicants.length + 1;
+  const isGroupApplication = coApplicants.length > 0;
 
   const isRescheduleOnly = isRescheduleOnlyPlan(activePlanTier);
   const showRescheduleModule = hasRescheduleFeature({
@@ -210,7 +222,9 @@ export default function ClientDashboardHomePage() {
       title: isJapan
         ? "Formulario MOFA & Itinerario"
         : "Formulario Inteligente DS-160",
-      desc: `${metrics.formCompletedCount} campos estratégicos completados en español.`,
+      desc: isGroupApplication
+        ? `${metrics.formCompletedCount} campos completados entre ${totalGroupMembers} integrantes.`
+        : `${metrics.formCompletedCount} campos estratégicos completados en español.`,
       href: "/dashboard/formulario",
     },
     {
@@ -243,6 +257,26 @@ export default function ClientDashboardHomePage() {
     const meetingDate = new Date(m.dateTime).getTime();
     return !isNaN(meetingDate) && meetingDate >= nowTime;
   });
+
+  const getDocsProgress = (docs?: VaultDocumentItem[]) => {
+    const list = Array.isArray(docs) ? docs : [];
+    const req = list.filter((d) => d.required);
+    const total = req.length || list.length;
+    const uploaded = req.filter(
+      (d) =>
+        d.status === "uploaded" ||
+        d.status === "verified" ||
+        Boolean(d.fileUrl)
+    ).length;
+    const verified = req.filter((d) => d.status === "verified").length;
+    const rejected = list.filter((d) => d.status === "rejected").length;
+    return { total, uploaded, verified, rejected };
+  };
+
+  const titularDocsForSummary =
+    Array.isArray(application?.documents) && application.documents.length > 0
+      ? application.documents
+      : getDefaultDocumentsByDestination(application?.destination || "USA");
 
   const renderBeforeAfterCard = () => (
     <div className="rounded-3xl bg-brand-white border border-brand-charcoal/10 p-6 sm:p-8 shadow-2xs space-y-6">
@@ -290,7 +324,6 @@ export default function ClientDashboardHomePage() {
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        {/* IZQUIERDA: CITA ORIGINAL */}
         <div
           className={`rounded-2xl p-6 border transition-all space-y-2 ${
             isRescheduled
@@ -313,7 +346,6 @@ export default function ClientDashboardHomePage() {
           </p>
         </div>
 
-        {/* DERECHA: VENTANA OBJETIVO O NUEVA FECHA CONFIRMADA */}
         <div
           className={`rounded-2xl p-6 border-2 space-y-2 ${
             isRescheduled
@@ -360,7 +392,6 @@ export default function ClientDashboardHomePage() {
         </div>
       </div>
 
-      {/* PREFERENCIAS DE DISPONIBILIDAD DEL CLIENTE */}
       <form
         onSubmit={handleSaveAvailability}
         className="rounded-2xl bg-brand-platinum/35 border border-brand-charcoal/10 p-4 sm:p-5 space-y-3"
@@ -409,28 +440,39 @@ export default function ClientDashboardHomePage() {
   return (
     <DashboardLayout>
       <div className="space-y-8 font-sans">
-        {/* ============================================================
-            BANNER PRINCIPAL (ADAPTADO A SOLO ADELANTO VS TRÁMITE COMPLETO)
-           ============================================================ */}
+        {/* BANNER PRINCIPAL */}
         <div className="rounded-3xl bg-brand-charcoal text-brand-white p-6 sm:p-8 border border-white/10 shadow-lg space-y-6">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
             <div className="space-y-2 max-w-2xl">
-              <div className="inline-flex items-center gap-2 rounded-full bg-brand-red/20 px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-brand-red">
-                {isRescheduleOnly ? (
-                  <>
-                    <Radio className="h-3.5 w-3.5" />
-                    <span>MONITOREO PRIORITARIO • 🇺🇸 ADELANTO DE CITA</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="h-3.5 w-3.5" />
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center gap-2 rounded-full bg-brand-red/20 px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-brand-red">
+                  {isRescheduleOnly ? (
+                    <>
+                      <Radio className="h-3.5 w-3.5" />
+                      <span>MONITOREO PRIORITARIO • 🇺🇸 ADELANTO DE CITA</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>
+                        EXPEDIENTE OFICIAL •{" "}
+                        {isJapan
+                          ? "🇯🇵 JAPÓN (MOFA)"
+                          : "🇺🇸 ESTADOS UNIDOS (B1/B2)"}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                {isGroupApplication && (
+                  <div className="inline-flex items-center gap-1.5 rounded-full bg-white/10 border border-white/15 px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-white">
+                    <Users className="h-3.5 w-3.5 text-brand-red" />
                     <span>
-                      EXPEDIENTE OFICIAL •{" "}
-                      {isJapan
-                        ? "🇯🇵 JAPÓN (MOFA)"
-                        : "🇺🇸 ESTADOS UNIDOS (B1/B2)"}
+                      {totalGroupMembers === 2
+                        ? "Pareja • 2 Integrantes"
+                        : `Grupo Familiar • ${totalGroupMembers} Integrantes`}
                     </span>
-                  </>
+                  </div>
                 )}
               </div>
 
@@ -441,6 +483,8 @@ export default function ClientDashboardHomePage() {
                 <p className="text-sm sm:text-base font-medium text-white/80">
                   {isRescheduleOnly
                     ? "Monitoreamos en tiempo real la disponibilidad para adelantar tu cita consular."
+                    : isGroupApplication
+                    ? "Así avanza la solicitud grupal de tu familia en tiempo real."
                     : "Así avanza tu solicitud consular en tiempo real."}
                 </p>
               </div>
@@ -455,9 +499,14 @@ export default function ClientDashboardHomePage() {
                     {activeAddOns.map((addon) => (
                       <span
                         key={addon}
-                        className="rounded-full bg-white/10 border border-white/15 px-2.5 py-0.5 text-[10px] font-bold text-white"
+                        className="inline-flex items-center gap-1.5 rounded-full bg-white/10 border border-white/15 px-2.5 py-0.5 text-[10px] font-bold text-white"
                       >
-                        + {getAddOnLabel(addon)}
+                        {addon === "adelanto_cita" ? (
+                          <CalendarClock className="h-3 w-3 text-brand-red shrink-0" />
+                        ) : (
+                          <Video className="h-3 w-3 text-brand-red shrink-0" />
+                        )}
+                        <span>{getAddOnLabel(addon)}</span>
                       </span>
                     ))}
                   </div>
@@ -474,7 +523,11 @@ export default function ClientDashboardHomePage() {
             <div className="w-full lg:w-72 rounded-2xl bg-white/5 border border-white/10 p-5 space-y-2.5 shrink-0">
               <div className="flex items-center justify-between text-xs font-bold">
                 <span className="text-white/80">
-                  {isRescheduleOnly ? "Avance del Adelanto" : "Progreso General"}
+                  {isRescheduleOnly
+                    ? "Avance del Adelanto"
+                    : isGroupApplication
+                    ? "Progreso del Grupo"
+                    : "Progreso General"}
                 </span>
                 <span className="font-display text-xl text-brand-red">
                   {metrics.progressPercentage}%
@@ -504,7 +557,6 @@ export default function ClientDashboardHomePage() {
             </div>
           </div>
 
-          {/* LÍNEA DE TIEMPO: 3 ETAPAS PARA SOLO ADELANTO / 4 ETAPAS PARA TRÁMITE COMPLETO */}
           {isRescheduleOnly ? (
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
               {rescheduleSteps.map((st) => {
@@ -593,7 +645,114 @@ export default function ClientDashboardHomePage() {
           )}
         </div>
 
-        {/* MÓDULO RADAR ANTES VS DESPUÉS (PARA SOLO ADELANTO O ADD-ON ACTIVO) */}
+        {/* RESUMEN DE INTEGRANTES DEL GRUPO (SOLO PARA PAREJAS / FAMILIAS) */}
+        {isGroupApplication && !isRescheduleOnly && (
+          <div className="rounded-3xl bg-brand-white border border-brand-charcoal/10 p-6 shadow-2xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-brand-platinum pb-3.5">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-charcoal text-white">
+                  <Users className="h-4 w-4 text-brand-red" />
+                </div>
+                <div>
+                  <h3 className="font-display text-sm sm:text-base font-bold text-brand-charcoal">
+                    Integrantes del Expediente ({totalGroupMembers})
+                  </h3>
+                  <p className="text-[11px] text-brand-charcoal/65">
+                    Gestiona el formulario y los documentos de cada persona desde un solo acceso.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-3 text-xs font-bold">
+                <Link
+                  href="/dashboard/formulario"
+                  className="text-brand-red hover:underline"
+                >
+                  Ir a Formularios →
+                </Link>
+                <Link
+                  href="/dashboard/boveda"
+                  className="text-brand-charcoal hover:text-brand-red hover:underline"
+                >
+                  Ir a Bóveda →
+                </Link>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              {(() => {
+                const titularFilled = countFilledFormFields(
+                  application?.formData
+                );
+                const titularDocs = getDocsProgress(titularDocsForSummary);
+                return (
+                  <div className="rounded-2xl bg-brand-platinum/35 border border-brand-charcoal/10 p-4 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-brand-charcoal truncate">
+                        {clientName}
+                      </p>
+                      <span className="rounded-full bg-brand-charcoal px-2.5 py-0.5 text-[10px] font-bold text-white uppercase shrink-0">
+                        Titular
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-brand-charcoal/70 pt-1 border-t border-brand-charcoal/10">
+                      <span>Formulario: {titularFilled} campos</span>
+                      <span>
+                        Docs: {titularDocs.uploaded}/{titularDocs.total}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {coApplicants.map((co) => {
+                const coFilled = countFilledFormFields(co.formData);
+                const coDocsList =
+                  Array.isArray(co.documents) && co.documents.length > 0
+                    ? co.documents
+                    : getDefaultDocumentsForApplicant(
+                        application?.destination || "USA",
+                        co.isMinor
+                      );
+                const coDocs = getDocsProgress(coDocsList);
+                return (
+                  <div
+                    key={co.id}
+                    className="rounded-2xl bg-brand-platinum/35 border border-brand-charcoal/10 p-4 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-brand-charcoal truncate">
+                        {formatDisplayName(co.fullName)}
+                      </p>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className="rounded-full bg-brand-white border border-brand-charcoal/15 px-2 py-0.5 text-[10px] font-bold text-brand-charcoal">
+                          {co.relationship}
+                        </span>
+                        {co.isMinor && (
+                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                            Menor
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-brand-charcoal/70 pt-1 border-t border-brand-charcoal/10">
+                      <span>Formulario: {coFilled} campos</span>
+                      <span
+                        className={
+                          coDocs.rejected > 0 ? "text-brand-red font-bold" : ""
+                        }
+                      >
+                        Docs: {coDocs.uploaded}/{coDocs.total}
+                        {coDocs.rejected > 0 ? " (Ajuste)" : ""}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* MÓDULO RADAR ANTES VS DESPUÉS */}
         {showRescheduleModule && renderBeforeAfterCard()}
 
         {/* TARJETAS DE ACCIÓN RÁPIDA (SOLO PARA TRÁMITES COMPLETOS) */}
@@ -722,11 +881,18 @@ export default function ClientDashboardHomePage() {
                       <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-brand-charcoal text-white">
                         <FileText className="h-4 w-4 text-brand-red" />
                       </div>
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-brand-charcoal truncate">
-                          {d.label}
-                        </p>
-                        <p className="text-[10px] text-brand-charcoal/60">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="text-xs font-bold text-brand-charcoal truncate">
+                            {d.label}
+                          </p>
+                          {d.applicantName && (
+                            <span className="rounded-full bg-brand-charcoal px-2 py-0.5 text-[9px] font-bold text-white uppercase shrink-0">
+                              {d.applicantName}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[10px] text-brand-charcoal/60 truncate">
                           {d.fileName || "Documento oficial"} • Emitido por{" "}
                           {formatDisplayName(d.uploadedBy || "Especialista")}
                         </p>
@@ -749,7 +915,7 @@ export default function ClientDashboardHomePage() {
             )}
           </div>
 
-          {/* ASESORÍA TITULAR & PRÓXIMAS REUNIONES (O UPSELL SIMULACRO SI ES SOLO ADELANTO) */}
+          {/* ASESORÍA TITULAR & PRÓXIMAS REUNIONES */}
           <div className="rounded-3xl bg-brand-white border border-brand-charcoal/10 p-6 shadow-2xs space-y-4">
             <div className="flex items-center justify-between border-b border-brand-platinum pb-3.5">
               <div className="flex items-center gap-2.5">
@@ -772,7 +938,6 @@ export default function ClientDashboardHomePage() {
               )}
             </div>
 
-            {/* Ficha del Asesor */}
             <div className="flex items-center justify-between rounded-2xl bg-brand-platinum/40 p-4 border border-brand-charcoal/10">
               <div className="flex items-center gap-3.5">
                 <div className="relative shrink-0">

@@ -7,9 +7,12 @@ import {
   AppNotification,
   ApplicationStatus,
   AuditLogEntry,
+  CoApplicantItem,
   DestinationCountry,
   PlanTier,
+  PreApprovedCoApplicant,
   ScheduledMeetingItem,
+  SmartFormData,
   SystemLogCategory,
   SystemLogEntry,
   SystemLogOutcome,
@@ -18,6 +21,8 @@ import {
   VaultDocumentItem,
   VisaApplication,
 } from "@/types/visa";
+
+export const CURRENT_TERMS_VERSION = "2026.1";
 
 export const ADDON_CATALOG: Record<
   AddOnType,
@@ -282,6 +287,83 @@ export function getDefaultDocumentsByDestination(
   ];
 }
 
+export function getDefaultDocumentsForApplicant(
+  destination: DestinationCountry,
+  isMinor: boolean = false
+): VaultDocumentItem[] {
+  if (!isMinor) {
+    return getDefaultDocumentsByDestination(destination);
+  }
+
+  return [
+    {
+      id: "doc_passport",
+      title: "Pasaporte Biométrico Vigente del Menor",
+      description:
+        "Escaneo claro de la hoja de datos biográficos del menor (y visas anteriores si aplica).",
+      required: true,
+      status: "pending",
+    },
+    {
+      id: destination === "JAPAN" ? "doc_photo_jp" : "doc_photo_us",
+      title:
+        destination === "JAPAN"
+          ? "Fotografía Consular 4.5 x 4.5 cm (Fondo Blanco)"
+          : "Fotografía Digital 5 x 5 cm (Fondo Blanco)",
+      description:
+        destination === "JAPAN"
+          ? "Formato oficial exigido por la Embajada del Japón (MOFA), rostro despejado."
+          : "Cumpliendo estándares del Departamento de Estado (sin gafas ni accesorios).",
+      required: true,
+      status: "pending",
+    },
+    {
+      id: "doc_minor_civil_registry",
+      title: "Registro Civil de Nacimiento (y Permiso si aplica)",
+      description:
+        "Soporte oficial de parentesco con el titular. Si viaja sin uno de los padres, incluir permiso autenticado.",
+      required: true,
+      status: "pending",
+    },
+  ];
+}
+
+export function buildCoApplicantItem(
+  input: PreApprovedCoApplicant,
+  destination: DestinationCountry,
+  isRescheduleOnly: boolean = false
+): CoApplicantItem {
+  const now = new Date().toISOString();
+  const cleanName = formatDisplayName(input.fullName) || "Acompañante";
+  return {
+    id:
+      input.id ||
+      `co_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+    fullName: cleanName,
+    relationship: input.relationship,
+    isMinor: Boolean(input.isMinor),
+    formData: {
+      fullName: cleanName,
+      ...(input.isMinor ? { currentOccupation: "Estudiante" } : {}),
+    },
+    documents: isRescheduleOnly
+      ? []
+      : getDefaultDocumentsForApplicant(destination, Boolean(input.isMinor)),
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function countFilledFormFields(fd?: SmartFormData | null): number {
+  if (!fd) return 0;
+  return Object.keys(fd).filter((k) => {
+    const val = fd[k];
+    if (typeof val === "string") return val.trim().length > 0;
+    if (typeof val === "boolean" || typeof val === "number") return true;
+    return false;
+  }).length;
+}
+
 export function buildAuditLogEntry(
   action: string,
   details: string,
@@ -323,7 +405,6 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
 
   const deliverables = normalizeToArray<any>(app.officialDeliverables);
 
-  // Flujo simplificado de 3 etapas para clientes de "Solo Adelanto de Cita"
   if (app.planTier === "Adelanto de Cita") {
     const trackingStatus = app.rescheduleTracking?.status || "validating";
 
@@ -378,10 +459,18 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
     };
   }
 
-  const docs = normalizeToArray<any>(app.documents);
+  const coApplicants = normalizeToArray<CoApplicantItem>(app.coApplicants);
   const meetings = normalizeToArray<any>(app.meetings);
 
-  const requiredDocs = docs.filter((d) =>
+  // Recopilar documentos de todos los integrantes del expediente (titular + acompañantes)
+  const titularDocs = normalizeToArray<any>(app.documents);
+  const allDocs: any[] = [...titularDocs];
+  coApplicants.forEach((co) => {
+    const coDocs = normalizeToArray<any>(co.documents);
+    allDocs.push(...coDocs);
+  });
+
+  const requiredDocs = allDocs.filter((d) =>
     typeof d?.required === "boolean" ? d.required : true
   );
   const totalReq = requiredDocs.length || 4;
@@ -398,13 +487,20 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
     (d) => d?.status === "verified" || d?.status === "approved"
   ).length;
 
-  const fd = app.formData || {};
-  const filledKeys = Object.keys(fd).filter((k) => {
-    const val = fd[k];
-    if (typeof val === "string") return val.trim().length > 0;
-    if (typeof val === "boolean" || typeof val === "number") return true;
-    return false;
+  // Avance de formulario promediado entre todos los integrantes (retrocompatible con titular único)
+  const titularFilled = countFilledFormFields(app.formData);
+  let totalFilledCount = titularFilled;
+  const memberRatios: number[] = [Math.min(1, titularFilled / 8)];
+
+  coApplicants.forEach((co) => {
+    const coFilled = countFilledFormFields(co.formData);
+    totalFilledCount += coFilled;
+    const target = co.isMinor ? 5 : 8;
+    memberRatios.push(Math.min(1, coFilled / target));
   });
+
+  const avgFormRatio =
+    memberRatios.reduce((acc, r) => acc + r, 0) / memberRatios.length;
 
   if (app.status === "approved" || app.status === "rejected") {
     return {
@@ -412,14 +508,14 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
       currentStep: 4,
       totalSteps: 4,
       autoStatus: app.status,
-      formCompletedCount: filledKeys.length,
+      formCompletedCount: totalFilledCount,
       verifiedDocsCount: verifiedReq,
       uploadedDocsCount: uploadedReq,
       requiredDocsTotal: totalReq,
     };
   }
 
-  const formScore = Math.min(35, Math.round((filledKeys.length / 8) * 35));
+  const formScore = Math.min(35, Math.round(avgFormRatio * 35));
   const uploadScore = Math.round((uploadedReq / totalReq) * 20);
   const verifyScore = Math.round((verifiedReq / totalReq) * 20);
 
@@ -442,14 +538,14 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
   let currentStep = 1;
   let autoStatus: ApplicationStatus = "onboarding";
 
-  if (filledKeys.length > 0 && filledKeys.length < 5) {
+  if (totalFilledCount > 0 && avgFormRatio < 0.625) {
     currentStep = 2;
     autoStatus = "form_in_progress";
-  } else if (filledKeys.length >= 5 && verifiedReq < totalReq) {
+  } else if (avgFormRatio >= 0.625 && verifiedReq < totalReq) {
     currentStep = 3;
     autoStatus =
       uploadedReq < totalReq ? "documents_pending" : "legal_review";
-  } else if (filledKeys.length >= 5 && verifiedReq >= totalReq) {
+  } else if (avgFormRatio >= 0.625 && verifiedReq >= totalReq) {
     currentStep = 4;
     autoStatus = "ready_for_consulate";
   }
@@ -459,7 +555,7 @@ export function calculateApplicationMetrics(app?: VisaApplication | null): {
     currentStep,
     totalSteps: 4,
     autoStatus,
-    formCompletedCount: filledKeys.length,
+    formCompletedCount: totalFilledCount,
     verifiedDocsCount: verifiedReq,
     uploadedDocsCount: uploadedReq,
     requiredDocsTotal: totalReq,
@@ -473,7 +569,8 @@ export async function initializeUserAndApplication(
   destination: DestinationCountry = "USA",
   role: UserRole = "client",
   planTier: PlanTier = "Priority Pro",
-  addOns: AddOnType[] = []
+  addOns: AddOnType[] = [],
+  preApprovedCoApplicants: PreApprovedCoApplicant[] = []
 ): Promise<void> {
   const userRef = doc(db, "users", uid);
   const appRef = doc(db, "applications", uid);
@@ -484,6 +581,14 @@ export async function initializeUserAndApplication(
   const isRescheduleOnly = planTier === "Adelanto de Cita";
   const includesReschedule =
     isRescheduleOnly || cleanAddOns.includes("adelanto_cita");
+
+  const initializedCoApplicants: CoApplicantItem[] = Array.isArray(
+    preApprovedCoApplicants
+  )
+    ? preApprovedCoApplicants.map((co) =>
+        buildCoApplicantItem(co, destination, isRescheduleOnly)
+      )
+    : [];
 
   const userSnap = await getDoc(userRef);
   if (!userSnap.exists()) {
@@ -508,9 +613,14 @@ export async function initializeUserAndApplication(
         ? ` + Add-ons: ${cleanAddOns.map(getAddOnLabel).join(", ")}`
         : "";
 
+    const groupSummary =
+      initializedCoApplicants.length > 0
+        ? ` • Grupo de ${initializedCoApplicants.length + 1} integrantes`
+        : "";
+
     const initialAudit = buildAuditLogEntry(
       "Provisionamiento de Expediente",
-      `Expediente inicializado para jurisdicción ${destination} (${planTier}${addOnSummary}).`,
+      `Expediente inicializado para jurisdicción ${destination} (${planTier}${addOnSummary}${groupSummary}).`,
       cleanName,
       role
     );
@@ -523,6 +633,12 @@ export async function initializeUserAndApplication(
         : "Expediente Consular Activado",
       message: isRescheduleOnly
         ? "Bienvenido a Global Visa Consulting. Tu radar de monitoreo para adelanto de cita en EE. UU. ya está activo."
+        : initializedCoApplicants.length > 0
+        ? `Bienvenido a Global Visa Consulting. Tu expediente grupal (${
+            initializedCoApplicants.length + 1
+          } integrantes) para ${
+            destination === "JAPAN" ? "Japón" : "Estados Unidos"
+          } está listo.`
         : `Bienvenido a Global Visa Consulting. Tu portal seguro para ${
             destination === "JAPAN" ? "Japón" : "Estados Unidos"
           } está listo.`,
@@ -544,6 +660,9 @@ export async function initializeUserAndApplication(
         : "Visa B1/B2 Turismo y Negocios — EE. UU.",
       planTier,
       addOns: cleanAddOns,
+      ...(initializedCoApplicants.length > 0
+        ? { coApplicants: initializedCoApplicants }
+        : {}),
       ...(includesReschedule
         ? {
             rescheduleTracking: {

@@ -32,10 +32,12 @@ import {
   TerminalSquare,
   Lock,
   CalendarClock,
+  Video,
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import {
   calculateApplicationMetrics,
+  CURRENT_TERMS_VERSION,
   formatDisplayName,
   getAddOnLabel,
   hasConsularRoomFeature,
@@ -52,6 +54,7 @@ import {
 } from "firebase/firestore";
 import { AppNotification } from "@/types/visa";
 import { BrandLogo } from "@/components/ui/BrandLogo";
+import { LegalConsentModal } from "@/components/dashboard/LegalConsentModal";
 
 const clientNavigation = [
   { name: "Resumen del Trámite", href: "/dashboard", icon: LayoutDashboard },
@@ -235,6 +238,18 @@ function DashboardLayoutInner({ children }: { children: ReactNode }) {
     addOns: activeAddOns,
   });
 
+  // Mostrar modal bloqueante de Ley 1581 solo a clientes que no hayan aceptado la versión vigente
+  const requiresLegalConsent = Boolean(
+    !loading &&
+      !isSigningOut &&
+      user &&
+      isTwoFactorVerified &&
+      profile &&
+      profile.role === "client" &&
+      (!profile.legalConsent?.accepted ||
+        profile.legalConsent?.version !== CURRENT_TERMS_VERSION)
+  );
+
   useEffect(() => {
     setMobileMenuOpen(false);
     setNotifOpen(false);
@@ -266,7 +281,7 @@ function DashboardLayoutInner({ children }: { children: ReactNode }) {
     };
   }, [notifOpen]);
 
-  // Guardián de rutas asíncrono: verifica usuario, 2FA, rol y alcance de plan simplificado
+  // Guardián de rutas asíncrono
   useEffect(() => {
     if (loading || isSigningOut) return;
 
@@ -285,7 +300,6 @@ function DashboardLayoutInner({ children }: { children: ReactNode }) {
       return;
     }
 
-    // Restringir rutas de trámite completo para clientes con "Solo Adelanto de Cita"
     if (!isStaff && isRescheduleOnly) {
       if (
         pathname.startsWith("/dashboard/formulario") ||
@@ -525,9 +539,14 @@ function DashboardLayoutInner({ children }: { children: ReactNode }) {
                   {activeAddOns.map((addon) => (
                     <span
                       key={addon}
-                      className="rounded-md bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-white/85"
+                      className="inline-flex items-center gap-1 rounded-md bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-white/85"
                     >
-                      + {getAddOnLabel(addon)}
+                      {addon === "adelanto_cita" ? (
+                        <CalendarClock className="h-3 w-3 text-brand-red shrink-0" />
+                      ) : (
+                        <Video className="h-3 w-3 text-brand-red shrink-0" />
+                      )}
+                      <span>{getAddOnLabel(addon)}</span>
                     </span>
                   ))}
                 </div>
@@ -695,6 +714,10 @@ function DashboardLayoutInner({ children }: { children: ReactNode }) {
 
   return (
     <div className="min-h-screen bg-brand-platinum/50 flex font-sans">
+      {requiresLegalConsent && profile && (
+        <LegalConsentModal profile={profile} application={application} />
+      )}
+
       <aside
         className={`hidden lg:flex h-screen sticky top-0 flex-col justify-between bg-brand-charcoal text-brand-white shrink-0 select-none transition-all duration-300 ease-in-out overflow-hidden ${
           desktopSidebarOpen

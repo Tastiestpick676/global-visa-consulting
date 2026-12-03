@@ -6,10 +6,11 @@ import { DashboardLayout } from "@/components/dashboard/DashboardLayout";
 import { useAuth } from "@/context/AuthContext";
 import { db } from "@/lib/firebase/config";
 import { doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
-import { SmartFormData } from "@/types/visa";
+import { CoApplicantItem, SmartFormData } from "@/types/visa";
 import {
   buildAuditLogEntry,
   calculateApplicationMetrics,
+  countFilledFormFields,
   formatDisplayName,
   recordSystemLog,
   sendInternalNotification,
@@ -25,6 +26,8 @@ import {
   Briefcase,
   ShieldCheck,
   User,
+  Users,
+  Copy,
   X,
 } from "lucide-react";
 
@@ -45,26 +48,67 @@ export default function FormularioInteligentePage() {
   const { user, profile, application } = useAuth();
   const isJapan = application?.destination === "JAPAN";
 
+  const coApplicants: CoApplicantItem[] = Array.isArray(
+    application?.coApplicants
+  )
+    ? application.coApplicants
+    : [];
+  const isGroupApplication = coApplicants.length > 0;
+
+  const [selectedApplicantId, setSelectedApplicantId] =
+    useState<string>("primary");
   const [formData, setFormData] = useState<SmartFormData>({});
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
 
-  // Cargar datos generales + recuperar los 4 campos PII reales desde la subcolección aislada private_pii/vault
+  const activeCoApplicant =
+    selectedApplicantId === "primary"
+      ? null
+      : coApplicants.find((c) => c.id === selectedApplicantId) || null;
+  const isEditingCoApplicant = Boolean(activeCoApplicant);
+  const isMinorApplicant = Boolean(activeCoApplicant?.isMinor);
+
+  // Si el acompañante seleccionado ya no existe, volver al titular
   useEffect(() => {
-    const loadFullFormForOwner = async () => {
-      const baseForm: SmartFormData = application?.formData
+    if (
+      selectedApplicantId !== "primary" &&
+      !coApplicants.some((c) => c.id === selectedApplicantId)
+    ) {
+      setSelectedApplicantId("primary");
+    }
+  }, [selectedApplicantId, coApplicants]);
+
+  // Cargar datos generales + recuperar los 4 campos PII reales desde private_pii/{vault | co_id}
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadFullFormForSelectedApplicant = async () => {
+      const targetCo =
+        selectedApplicantId === "primary"
+          ? null
+          : (application?.coApplicants || []).find(
+              (c) => c.id === selectedApplicantId
+            ) || null;
+
+      const baseForm: SmartFormData = targetCo
+        ? {
+            fullName: formatDisplayName(targetCo.fullName),
+            ...(targetCo.formData || {}),
+          }
+        : application?.formData
         ? { ...application.formData }
         : profile?.fullName
         ? { fullName: formatDisplayName(profile.fullName) }
         : {};
 
       if (application?.id) {
+        const piiDocId = targetCo ? `co_${targetCo.id}` : "vault";
         try {
           const vaultSnap = await getDoc(
-            doc(db, "applications", application.id, "private_pii", "vault")
+            doc(db, "applications", application.id, "private_pii", piiDocId)
           );
-          if (vaultSnap.exists()) {
+          if (!cancelled && vaultSnap.exists()) {
             const piiData = vaultSnap.data();
             setFormData({
               ...baseForm,
@@ -80,17 +124,56 @@ export default function FormularioInteligentePage() {
         } catch {}
       }
 
-      setFormData(baseForm);
+      if (!cancelled) {
+        setFormData(baseForm);
+      }
     };
 
-    loadFullFormForOwner();
-  }, [application, profile]);
+    loadFullFormForSelectedApplicant();
+    return () => {
+      cancelled = true;
+    };
+  }, [application, profile, selectedApplicantId]);
+
+  const handleSelectApplicant = (nextId: string) => {
+    setSelectedApplicantId(nextId);
+    setFeedback("");
+    setErrorMsg("");
+  };
 
   const handleChange = (field: keyof SmartFormData, value: string) => {
     setFormData((prev) => ({
       ...prev,
       [field]: value,
     }));
+  };
+
+  const handleCopyTripFromPrimary = () => {
+    if (!application?.formData || !activeCoApplicant) return;
+    const primaryFd = application.formData;
+    setFormData((prev) => ({
+      ...prev,
+      homeAddress: primaryFd.homeAddress || prev.homeAddress || "",
+      intendedArrivalDate:
+        primaryFd.intendedArrivalDate || prev.intendedArrivalDate || "",
+      intendedStayDuration:
+        primaryFd.intendedStayDuration || prev.intendedStayDuration || "",
+      tripPayer: primaryFd.tripPayer || prev.tripPayer || "Patrocinador / Familiar",
+      destinationCities:
+        primaryFd.destinationCities || prev.destinationCities || "",
+      accommodationDetails:
+        primaryFd.accommodationDetails || prev.accommodationDetails || "",
+      japanEntryPort: primaryFd.japanEntryPort || prev.japanEntryPort || "",
+      japanDailyItinerarySummary:
+        primaryFd.japanDailyItinerarySummary ||
+        prev.japanDailyItinerarySummary ||
+        "",
+    }));
+    setFeedback(
+      `Datos de viaje y alojamiento copiados del titular para ${formatDisplayName(
+        activeCoApplicant.fullName
+      )}. Recuerda guardar los cambios.`
+    );
   };
 
   const handleSaveForm = async (e: React.FormEvent) => {
@@ -102,88 +185,189 @@ export default function FormularioInteligentePage() {
     setErrorMsg("");
 
     try {
-      const cleanName = formatDisplayName(
-        formData.fullName || profile?.fullName || user.displayName || "Cliente"
-      );
-
-      // 1. Cierre F-04: Guardar los valores PII reales únicamente en la subcolección aislada private_pii/vault
       const now = new Date().toISOString();
-      await setDoc(
-        doc(db, "applications", application.id, "private_pii", "vault"),
-        {
-          nationalId: (formData.nationalId || "").trim(),
-          passportNumber: (formData.passportNumber || "").trim(),
-          monthlyIncomeCop: (formData.monthlyIncomeCop || "").trim(),
-          mobilePhone: (formData.mobilePhone || "").trim(),
+      const actorName = formatDisplayName(
+        profile?.fullName || user.displayName || "Titular"
+      );
+
+      if (activeCoApplicant) {
+        const cleanCoName = formatDisplayName(
+          formData.fullName || activeCoApplicant.fullName
+        );
+        const piiDocId = `co_${activeCoApplicant.id}`;
+
+        // 1. Guardar PII real del acompañante únicamente en subcolección aislada
+        await setDoc(
+          doc(db, "applications", application.id, "private_pii", piiDocId),
+          {
+            nationalId: (formData.nationalId || "").trim(),
+            passportNumber: (formData.passportNumber || "").trim(),
+            monthlyIncomeCop: (formData.monthlyIncomeCop || "").trim(),
+            mobilePhone: (formData.mobilePhone || "").trim(),
+            updatedAt: now,
+          },
+          { merge: true }
+        );
+
+        // 2. Guardar versión enmascarada dentro de coApplicants[]
+        const maskedCoForm: SmartFormData = {
+          ...formData,
+          fullName: cleanCoName,
+          nationalId: maskForSummaryDocument(formData.nationalId),
+          passportNumber: maskForSummaryDocument(formData.passportNumber),
+          monthlyIncomeCop: maskForSummaryDocument(formData.monthlyIncomeCop),
+          mobilePhone: maskForSummaryDocument(formData.mobilePhone),
+        };
+
+        const updatedCoApplicants: CoApplicantItem[] = coApplicants.map((c) =>
+          c.id === activeCoApplicant.id
+            ? {
+                ...c,
+                fullName: cleanCoName,
+                formData: maskedCoForm,
+                updatedAt: now,
+              }
+            : c
+        );
+
+        const tempApp = {
+          ...application,
+          coApplicants: updatedCoApplicants,
+        };
+        const metrics = calculateApplicationMetrics(tempApp);
+        const coFilledCount = countFilledFormFields(maskedCoForm);
+
+        const auditEntry = buildAuditLogEntry(
+          `Actualización Formulario Acompañante: ${cleanCoName}`,
+          `${actorName} guardó ${coFilledCount} campos para ${cleanCoName} (${activeCoApplicant.relationship}) con aislamiento PII activo (${metrics.progressPercentage}% avance grupal).`,
+          actorName,
+          profile?.role || "client"
+        );
+
+        const existingLogs = Array.isArray(application.auditLogs)
+          ? application.auditLogs
+          : [];
+
+        await updateDoc(doc(db, "applications", application.id), {
+          coApplicants: updatedCoApplicants,
+          progressPercentage: metrics.progressPercentage,
+          currentStep: metrics.currentStep,
+          status: metrics.autoStatus,
+          auditLogs: [auditEntry, ...existingLogs],
           updatedAt: now,
-        },
-        { merge: true }
-      );
+        });
 
-      // 2. En el documento principal applications/{id}, guardar los 4 campos PII ya truncados/enmascarados
-      const maskedFormForMainDoc: SmartFormData = {
-        ...formData,
-        fullName: cleanName,
-        nationalId: maskForSummaryDocument(formData.nationalId),
-        passportNumber: maskForSummaryDocument(formData.passportNumber),
-        monthlyIncomeCop: maskForSummaryDocument(formData.monthlyIncomeCop),
-        mobilePhone: maskForSummaryDocument(formData.mobilePhone),
-      };
+        await recordSystemLog({
+          category: "CASE_TRACEABILITY",
+          eventType: `Guardado Formulario Acompañante (${activeCoApplicant.relationship})`,
+          outcome: "SUCCESS",
+          actorEmail: user.email || "cliente",
+          actorName,
+          actorRole: profile?.role || "client",
+          targetResource: `${cleanCoName} — Grupo de ${actorName}`,
+          details: `Cuestionario de acompañante actualizado (${coFilledCount} campos) con segregación PII en private_pii/${piiDocId}.`,
+        });
 
-      const tempApp = {
-        ...application,
-        formData: maskedFormForMainDoc,
-      };
-      const metrics = calculateApplicationMetrics(tempApp);
+        await sendInternalNotification(
+          application.assignedAdvisorId || "STAFF",
+          `Formulario de acompañante actualizado: ${cleanCoName}`,
+          `${actorName} actualizó el formulario de ${cleanCoName} (${activeCoApplicant.relationship}).`,
+          `/dashboard/admin/caso/${application.id}`
+        );
 
-      const auditEntry = buildAuditLogEntry(
-        isJapan
-          ? "Actualización de Cuestionario MOFA / Japón"
-          : "Actualización de Formulario Inteligente DS-160",
-        `El titular guardó ${metrics.formCompletedCount} campos estratégicos con aislamiento PII activo (${metrics.progressPercentage}% de avance).`,
-        cleanName,
-        profile?.role || "client"
-      );
+        setFeedback(
+          `¡Respuestas de ${cleanCoName} guardadas con aislamiento PII! Avance del grupo actualizado.`
+        );
+      } else {
+        const cleanName = formatDisplayName(
+          formData.fullName ||
+            profile?.fullName ||
+            user.displayName ||
+            "Cliente"
+        );
 
-      const existingLogs = Array.isArray(application.auditLogs)
-        ? application.auditLogs
-        : [];
+        await setDoc(
+          doc(db, "applications", application.id, "private_pii", "vault"),
+          {
+            nationalId: (formData.nationalId || "").trim(),
+            passportNumber: (formData.passportNumber || "").trim(),
+            monthlyIncomeCop: (formData.monthlyIncomeCop || "").trim(),
+            mobilePhone: (formData.mobilePhone || "").trim(),
+            updatedAt: now,
+          },
+          { merge: true }
+        );
 
-      await updateDoc(doc(db, "applications", application.id), {
-        clientName: cleanName,
-        formData: maskedFormForMainDoc,
-        progressPercentage: metrics.progressPercentage,
-        currentStep: metrics.currentStep,
-        status: metrics.autoStatus,
-        auditLogs: [auditEntry, ...existingLogs],
-        updatedAt: now,
-      });
+        const maskedFormForMainDoc: SmartFormData = {
+          ...formData,
+          fullName: cleanName,
+          nationalId: maskForSummaryDocument(formData.nationalId),
+          passportNumber: maskForSummaryDocument(formData.passportNumber),
+          monthlyIncomeCop: maskForSummaryDocument(formData.monthlyIncomeCop),
+          mobilePhone: maskForSummaryDocument(formData.mobilePhone),
+        };
 
-      await recordSystemLog({
-        category: "CASE_TRACEABILITY",
-        eventType: isJapan
-          ? "Guardado de Cuestionario MOFA (PII Aislado)"
-          : "Guardado de Formulario DS-160 (PII Aislado)",
-        outcome: "SUCCESS",
-        actorEmail: user.email || "cliente",
-        actorName: cleanName,
-        actorRole: profile?.role || "client",
-        targetResource: `${cleanName} (${application.destination})`,
-        details: `Cuestionario actualizado (${metrics.formCompletedCount} campos) con segregación criptográfica en subcolección private_pii.`,
-      });
+        const tempApp = {
+          ...application,
+          formData: maskedFormForMainDoc,
+        };
+        const metrics = calculateApplicationMetrics(tempApp);
 
-      await sendInternalNotification(
-        application.assignedAdvisorId || "STAFF",
-        `Formulario actualizado: ${cleanName}`,
-        `${cleanName} actualizó su Formulario Inteligente (${
-          isJapan ? "Japón MOFA" : "EE. UU. DS-160"
-        }).`,
-        `/dashboard/admin/caso/${application.id}`
-      );
+        const auditEntry = buildAuditLogEntry(
+          isJapan
+            ? "Actualización de Cuestionario MOFA / Japón"
+            : "Actualización de Formulario Inteligente DS-160",
+          `El titular guardó ${countFilledFormFields(
+            maskedFormForMainDoc
+          )} campos estratégicos con aislamiento PII activo (${
+            metrics.progressPercentage
+          }% de avance).`,
+          cleanName,
+          profile?.role || "client"
+        );
 
-      setFeedback(
-        "¡Respuestas guardadas con aislamiento PII! Tu porcentaje de avance se ha actualizado."
-      );
+        const existingLogs = Array.isArray(application.auditLogs)
+          ? application.auditLogs
+          : [];
+
+        await updateDoc(doc(db, "applications", application.id), {
+          clientName: cleanName,
+          formData: maskedFormForMainDoc,
+          progressPercentage: metrics.progressPercentage,
+          currentStep: metrics.currentStep,
+          status: metrics.autoStatus,
+          auditLogs: [auditEntry, ...existingLogs],
+          updatedAt: now,
+        });
+
+        await recordSystemLog({
+          category: "CASE_TRACEABILITY",
+          eventType: isJapan
+            ? "Guardado de Cuestionario MOFA (PII Aislado)"
+            : "Guardado de Formulario DS-160 (PII Aislado)",
+          outcome: "SUCCESS",
+          actorEmail: user.email || "cliente",
+          actorName: cleanName,
+          actorRole: profile?.role || "client",
+          targetResource: `${cleanName} (${application.destination})`,
+          details: `Cuestionario actualizado (${countFilledFormFields(
+            maskedFormForMainDoc
+          )} campos) con segregación criptográfica en subcolección private_pii.`,
+        });
+
+        await sendInternalNotification(
+          application.assignedAdvisorId || "STAFF",
+          `Formulario actualizado: ${cleanName}`,
+          `${cleanName} actualizó su Formulario Inteligente (${
+            isJapan ? "Japón MOFA" : "EE. UU. DS-160"
+          }).`,
+          `/dashboard/admin/caso/${application.id}`
+        );
+
+        setFeedback(
+          "¡Respuestas guardadas con aislamiento PII! Tu porcentaje de avance se ha actualizado."
+        );
+      }
     } catch {
       setErrorMsg("No se pudieron guardar los cambios. Intenta nuevamente.");
     } finally {
@@ -191,8 +375,13 @@ export default function FormularioInteligentePage() {
     }
   };
 
-  const liveMetrics = calculateApplicationMetrics(
-    application ? { ...application, formData } : null
+  const currentMemberFilledCount = countFilledFormFields(formData);
+  const currentMemberTarget = isMinorApplicant ? 6 : 10;
+  const primaryName = formatDisplayName(
+    application?.formData?.fullName ||
+      application?.clientName ||
+      profile?.fullName ||
+      "Titular"
   );
 
   return (
@@ -222,9 +411,13 @@ export default function FormularioInteligentePage() {
 
           <div className="rounded-2xl bg-white/5 border border-white/10 p-4 shrink-0 space-y-2 min-w-[210px]">
             <div className="flex items-center justify-between text-xs font-bold">
-              <span className="text-white/75">Campos Completados</span>
+              <span className="text-white/75">
+                {isEditingCoApplicant
+                  ? "Campos Acompañante"
+                  : "Campos Completados"}
+              </span>
               <span className="text-brand-red">
-                {liveMetrics.formCompletedCount} respuestas
+                {currentMemberFilledCount} respuestas
               </span>
             </div>
             <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden">
@@ -233,7 +426,9 @@ export default function FormularioInteligentePage() {
                 style={{
                   width: `${Math.min(
                     100,
-                    Math.round((liveMetrics.formCompletedCount / 10) * 100)
+                    Math.round(
+                      (currentMemberFilledCount / currentMemberTarget) * 100
+                    )
                   )}%`,
                 }}
               />
@@ -244,6 +439,82 @@ export default function FormularioInteligentePage() {
             </p>
           </div>
         </div>
+
+        {/* BARRA DE INTEGRANTES DEL GRUPO (SOLO SI HAY ACOMPAÑANTES) */}
+        {isGroupApplication && (
+          <div className="rounded-2xl bg-brand-white border border-brand-charcoal/10 p-4 shadow-2xs space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-brand-charcoal">
+                <Users className="h-4 w-4 text-brand-red" />
+                <span>
+                  Selecciona el integrante para completar su formulario:
+                </span>
+              </div>
+              {isEditingCoApplicant && (
+                <button
+                  type="button"
+                  onClick={handleCopyTripFromPrimary}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-brand-platinum/80 hover:bg-brand-charcoal hover:text-white px-3.5 py-1.5 text-[11px] font-bold text-brand-charcoal transition-all cursor-pointer self-start sm:self-auto"
+                >
+                  <Copy className="h-3.5 w-3.5 text-brand-red" />
+                  <span>Copiar datos de viaje del titular</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              <button
+                type="button"
+                onClick={() => handleSelectApplicant("primary")}
+                className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold whitespace-nowrap transition-all cursor-pointer shrink-0 border ${
+                  selectedApplicantId === "primary"
+                    ? "bg-brand-charcoal text-white border-brand-charcoal shadow-xs"
+                    : "bg-brand-platinum/40 text-brand-charcoal/80 border-brand-charcoal/10 hover:border-brand-red"
+                }`}
+              >
+                <span>{primaryName}</span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                    selectedApplicantId === "primary"
+                      ? "bg-brand-red text-white"
+                      : "bg-brand-white text-brand-charcoal/70"
+                  }`}
+                >
+                  Titular • {countFilledFormFields(application?.formData)}
+                </span>
+              </button>
+
+              {coApplicants.map((co) => {
+                const isSelected = selectedApplicantId === co.id;
+                const filled = countFilledFormFields(co.formData);
+                return (
+                  <button
+                    key={co.id}
+                    type="button"
+                    onClick={() => handleSelectApplicant(co.id)}
+                    className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold whitespace-nowrap transition-all cursor-pointer shrink-0 border ${
+                      isSelected
+                        ? "bg-brand-charcoal text-white border-brand-charcoal shadow-xs"
+                        : "bg-brand-platinum/40 text-brand-charcoal/80 border-brand-charcoal/10 hover:border-brand-red"
+                    }`}
+                  >
+                    <span>{formatDisplayName(co.fullName)}</span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                        isSelected
+                          ? "bg-brand-red text-white"
+                          : "bg-brand-white text-brand-charcoal/70"
+                      }`}
+                    >
+                      {co.relationship}
+                      {co.isMinor ? " (Menor)" : ""} • {filled}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {feedback && (
           <div className="flex items-center justify-between gap-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-4 text-xs font-semibold text-emerald-800">
@@ -280,18 +551,30 @@ export default function FormularioInteligentePage() {
         )}
 
         <section className="rounded-3xl bg-brand-white border border-brand-charcoal/10 p-6 sm:p-8 shadow-2xs space-y-5">
-          <div className="flex items-center gap-3 border-b border-brand-platinum pb-4">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-charcoal text-white">
-              <User className="h-5 w-5" />
+          <div className="flex items-center justify-between gap-3 border-b border-brand-platinum pb-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-charcoal text-white">
+                <User className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-bold text-brand-charcoal">
+                  1. Identidad Personal y Documento de Viaje (PII Protegido)
+                </h3>
+                <p className="text-xs text-brand-charcoal/70">
+                  {activeCoApplicant
+                    ? `Datos tal como aparecen en el pasaporte de ${formatDisplayName(
+                        activeCoApplicant.fullName
+                      )}.`
+                    : "Tal como aparece en tu pasaporte biométrico vigente."}
+                </p>
+              </div>
             </div>
-            <div>
-              <h3 className="font-display text-base font-bold text-brand-charcoal">
-                1. Identidad Personal y Documento de Viaje (PII Protegido)
-              </h3>
-              <p className="text-xs text-brand-charcoal/70">
-                Tal como aparece en tu pasaporte biométrico vigente.
-              </p>
-            </div>
+            {activeCoApplicant && (
+              <span className="rounded-full bg-brand-platinum px-3 py-1 text-[10px] font-bold uppercase text-brand-charcoal shrink-0">
+                {activeCoApplicant.relationship}
+                {isMinorApplicant ? " • Menor de edad" : ""}
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -311,7 +594,9 @@ export default function FormularioInteligentePage() {
 
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-brand-charcoal">
-                Documento de Identidad (Cédula / DNI) *
+                {isMinorApplicant
+                  ? "Tarjeta de Identidad / NUIP *"
+                  : "Documento de Identidad (Cédula / DNI) *"}
               </label>
               <input
                 type="text"
@@ -356,11 +641,11 @@ export default function FormularioInteligentePage() {
 
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-brand-charcoal">
-                Teléfono Móvil / WhatsApp *
+                Teléfono Móvil / WhatsApp {isMinorApplicant ? "(Opcional)" : "*"}
               </label>
               <input
                 type="tel"
-                required
+                required={!isMinorApplicant}
                 value={formData.mobilePhone || ""}
                 onChange={(e) => handleChange("mobilePhone", e.target.value)}
                 placeholder="+57 300 000 0000"
@@ -439,7 +724,12 @@ export default function FormularioInteligentePage() {
                 ¿Quién costea los gastos del viaje?
               </label>
               <select
-                value={formData.tripPayer || "Recursos Propios"}
+                value={
+                  formData.tripPayer ||
+                  (isMinorApplicant
+                    ? "Patrocinador / Familiar"
+                    : "Recursos Propios")
+                }
                 onChange={(e) => handleChange("tripPayer", e.target.value)}
                 className={inputClass}
               >
@@ -539,8 +829,9 @@ export default function FormularioInteligentePage() {
                 3. Perfil de Arraigo Laboral y Solvencia Financiera
               </h3>
               <p className="text-xs text-brand-charcoal/70">
-                Pilar fundamental para demostrar tus vínculos económicos y
-                profesionales.
+                {isMinorApplicant
+                  ? "Para menores de edad estos campos son opcionales; basta indicar colegio o universidad."
+                  : "Pilar fundamental para demostrar tus vínculos económicos y profesionales."}
               </p>
             </div>
           </div>
@@ -548,10 +839,13 @@ export default function FormularioInteligentePage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-brand-charcoal">
-                Ocupación Principal *
+                Ocupación Principal {isMinorApplicant ? "" : "*"}
               </label>
               <select
-                value={formData.currentOccupation || "Empleado"}
+                value={
+                  formData.currentOccupation ||
+                  (isMinorApplicant ? "Estudiante" : "Empleado")
+                }
                 onChange={(e) =>
                   handleChange("currentOccupation", e.target.value)
                 }
@@ -568,46 +862,60 @@ export default function FormularioInteligentePage() {
 
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-brand-charcoal">
-                Empresa o Negocio Actual *
+                {isMinorApplicant
+                  ? "Colegio / Institución (Opcional)"
+                  : "Empresa o Negocio Actual *"}
               </label>
               <input
                 type="text"
-                required
+                required={!isMinorApplicant}
                 value={formData.employerOrBusinessName || ""}
                 onChange={(e) =>
                   handleChange("employerOrBusinessName", e.target.value)
                 }
-                placeholder="Nombre de la empresa"
+                placeholder={
+                  isMinorApplicant
+                    ? "Nombre del colegio o universidad"
+                    : "Nombre de la empresa"
+                }
                 className={inputClass}
               />
             </div>
 
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-brand-charcoal">
-                Cargo o Rol Desempeñado *
+                {isMinorApplicant
+                  ? "Grado / Curso (Opcional)"
+                  : "Cargo o Rol Desempeñado *"}
               </label>
               <input
                 type="text"
-                required
+                required={!isMinorApplicant}
                 value={formData.jobTitle || ""}
                 onChange={(e) => handleChange("jobTitle", e.target.value)}
-                placeholder="Ej. Ingeniero / Gerente Comercial"
+                placeholder={
+                  isMinorApplicant
+                    ? "Ej. Grado 7° / Primaria"
+                    : "Ej. Ingeniero / Gerente Comercial"
+                }
                 className={inputClass}
               />
             </div>
 
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-brand-charcoal">
-                Ingresos Mensuales Promedio (COP) *
+                Ingresos Mensuales (COP) {isMinorApplicant ? "(Opcional)" : "*"}
               </label>
               <input
                 type="text"
-                required
+                required={!isMinorApplicant}
                 value={formData.monthlyIncomeCop || ""}
                 onChange={(e) =>
                   handleChange("monthlyIncomeCop", e.target.value)
                 }
-                placeholder="Ej. $8.500.000 COP"
+                placeholder={
+                  isMinorApplicant ? "No aplica (dependiente)" : "Ej. $8.500.000 COP"
+                }
                 className={inputClass}
               />
             </div>
@@ -615,7 +923,7 @@ export default function FormularioInteligentePage() {
 
           <div className="space-y-1.5">
             <label className="block text-xs font-semibold text-brand-charcoal">
-              Breve descripción de tus funciones laborales o actividad comercial
+              Breve descripción de funciones laborales o actividad actual
             </label>
             <textarea
               rows={2}
@@ -690,7 +998,7 @@ export default function FormularioInteligentePage() {
                 onChange={(e) =>
                   handleChange("refusalExplanation", e.target.value)
                 }
-                placeholder="Indica en qué año ocurrió y qué cambió positivamente en tu perfil laboral o familiar desde entonces..."
+                placeholder="Indica en qué año ocurrió y qué cambió positivamente en el perfil laboral o familiar desde entonces..."
                 className={textareaClass}
               />
             </div>
@@ -700,19 +1008,23 @@ export default function FormularioInteligentePage() {
             <p className="text-xs text-brand-charcoal/70 flex items-center gap-2">
               <FileText className="h-4 w-4 text-brand-red shrink-0" />
               <span>
-                Puedes guardar avances parciales y regresar cuando quieras.
+                Puedes guardar avances parciales por cada integrante y regresar cuando quieras.
               </span>
             </p>
 
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-2 rounded-full bg-brand-red px-8 py-4 text-xs sm:text-sm font-bold text-white shadow-lg shadow-brand-red/25 hover:bg-brand-charcoal disabled:opacity-50 transition-all"
+              className="inline-flex items-center gap-2 rounded-full bg-brand-red px-8 py-4 text-xs sm:text-sm font-bold text-white shadow-lg shadow-brand-red/25 hover:bg-brand-charcoal disabled:opacity-50 transition-all cursor-pointer"
             >
               <Save className="h-4 w-4" />
               <span>
                 {saving
                   ? "Cifrando y guardando..."
+                  : activeCoApplicant
+                  ? `Guardar Formulario de ${formatDisplayName(
+                      activeCoApplicant.fullName
+                    )}`
                   : "Guardar Respuestas del Formulario"}
               </span>
             </button>

@@ -26,9 +26,11 @@ import {
 } from "firebase/storage";
 import {
   AddOnType,
+  CoApplicantRelationship,
   ConsularResourceItem,
   DestinationCountry,
   PlanTier,
+  PreApprovedCoApplicant,
   PreApprovedUser,
   SystemLogCategory,
   SystemLogEntry,
@@ -48,7 +50,9 @@ import {
 } from "@/lib/firebase/db";
 import {
   UserPlus,
+  Users,
   Trash2,
+  Check,
   CheckCircle2,
   AlertCircle,
   ShieldAlert,
@@ -62,6 +66,7 @@ import {
   Plus,
   UploadCloud,
   Video,
+  CalendarClock,
   Sparkles,
   Link2,
   UserCircle,
@@ -78,6 +83,25 @@ import {
 
 const inputBaseClass =
   "h-11 w-full rounded-xl bg-brand-platinum/50 border border-brand-charcoal/10 px-3.5 text-sm font-sans text-brand-charcoal focus:bg-brand-white focus:border-brand-red focus:outline-none focus:ring-2 focus:ring-brand-red/15 transition-all";
+
+const RELATIONSHIPS: CoApplicantRelationship[] = [
+  "Cónyuge / Pareja",
+  "Hijo / Hija",
+  "Padre / Madre",
+  "Hermano / Hermana",
+  "Acompañante",
+];
+
+function renderAddOnIcon(
+  addon: AddOnType,
+  className = "h-3.5 w-3.5 shrink-0"
+) {
+  return addon === "adelanto_cita" ? (
+    <CalendarClock className={className} />
+  ) : (
+    <Video className={className} />
+  );
+}
 
 function AdminDashboardContent() {
   const { user, profile } = useAuth();
@@ -112,14 +136,23 @@ function AdminDashboardContent() {
   >("ALL");
   const [logSearchQuery, setLogSearchQuery] = useState("");
 
-  // Formulario Alta de Cliente
+  // Formulario Alta de Cliente + Switches opcionales (Add-ons y Acompañantes)
   const [clientEmail, setClientEmail] = useState("");
   const [clientName, setClientName] = useState("");
   const [clientPhone, setClientPhone] = useState("");
   const [clientDestination, setClientDestination] =
     useState<DestinationCountry>("USA");
   const [clientPlan, setClientPlan] = useState<PlanTier>("Priority Pro");
+  const [includeAddOns, setIncludeAddOns] = useState(false);
   const [clientAddOns, setClientAddOns] = useState<AddOnType[]>([]);
+  const [includeCoApplicants, setIncludeCoApplicants] = useState(false);
+  const [clientCoApplicants, setClientCoApplicants] = useState<
+    PreApprovedCoApplicant[]
+  >([]);
+  const [newCoName, setNewCoName] = useState("");
+  const [newCoRelationship, setNewCoRelationship] =
+    useState<CoApplicantRelationship>("Cónyuge / Pareja");
+  const [newCoIsMinor, setNewCoIsMinor] = useState(false);
 
   // Formulario Alta de Staff (Asesor / Admin)
   const [staffEmail, setStaffEmail] = useState("");
@@ -170,10 +203,51 @@ function AdminDashboardContent() {
     }
   };
 
+  const handleToggleIncludeAddOns = () => {
+    setIncludeAddOns((prev) => {
+      const next = !prev;
+      if (!next) {
+        setClientAddOns([]);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleIncludeCoApplicants = () => {
+    setIncludeCoApplicants((prev) => {
+      const next = !prev;
+      if (!next) {
+        setClientCoApplicants([]);
+        setNewCoName("");
+        setNewCoIsMinor(false);
+      }
+      return next;
+    });
+  };
+
   const toggleClientAddOn = (addon: AddOnType) => {
     setClientAddOns((prev) =>
       prev.includes(addon) ? prev.filter((a) => a !== addon) : [...prev, addon]
     );
+  };
+
+  const handleAddDraftCoApplicant = () => {
+    const clean = formatDisplayName(newCoName);
+    if (!clean) return;
+    const item: PreApprovedCoApplicant = {
+      id: `co_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      fullName: clean,
+      relationship: newCoRelationship,
+      isMinor: newCoIsMinor,
+    };
+    setClientCoApplicants((prev) => [...prev, item]);
+    setNewCoName("");
+    setNewCoRelationship("Hijo / Hija");
+    setNewCoIsMinor(false);
+  };
+
+  const handleRemoveDraftCoApplicant = (id: string) => {
+    setClientCoApplicants((prev) => prev.filter((c) => c.id !== id));
   };
 
   const availableAddOnsForNewClient = (
@@ -246,7 +320,6 @@ function AdminDashboardContent() {
         setConsularResources(resources);
       } catch {}
 
-      // Consolidación Inteligente de Logs (system_logs + auditLogs de Casos + Eventos IAM/Auth)
       const unifiedLogs: SystemLogEntry[] = [];
       const seenIds = new Set<string>();
 
@@ -317,6 +390,10 @@ function AdminDashboardContent() {
         const iamId = `iam_allow_${a.email}`;
         if (!seenIds.has(iamId) && a.createdAt) {
           seenIds.add(iamId);
+          const groupNote =
+            Array.isArray(a.coApplicants) && a.coApplicants.length > 0
+              ? ` • Grupo (${a.coApplicants.length + 1} integrantes)`
+              : "";
           unifiedLogs.push({
             id: iamId,
             timestamp: a.createdAt,
@@ -336,7 +413,7 @@ function AdminDashboardContent() {
               a.addOns && a.addOns.length > 0
                 ? ` • Add-ons: ${a.addOns.map(getAddOnLabel).join(", ")}`
                 : ""
-            }.`,
+            }${groupNote}.`,
           });
         }
       });
@@ -546,6 +623,9 @@ function AdminDashboardContent() {
     const cleanEmail = clientEmail.trim().toLowerCase();
     if (!cleanEmail) return;
 
+    const finalAddOns = includeAddOns ? clientAddOns : [];
+    const finalCoApplicants = includeCoApplicants ? clientCoApplicants : [];
+
     try {
       const payload: PreApprovedUser = {
         email: cleanEmail,
@@ -554,7 +634,10 @@ function AdminDashboardContent() {
         role: "client",
         destination: clientDestination,
         planTier: clientPlan,
-        addOns: clientAddOns,
+        addOns: finalAddOns,
+        ...(finalCoApplicants.length > 0
+          ? { coApplicants: finalCoApplicants }
+          : {}),
         createdBy: profile?.email || "staff",
         createdAt: new Date().toISOString(),
       };
@@ -562,8 +645,14 @@ function AdminDashboardContent() {
       await setDoc(doc(db, "allowed_emails", cleanEmail), payload);
 
       const addOnText =
-        clientAddOns.length > 0
-          ? ` • Add-ons: ${clientAddOns.map(getAddOnLabel).join(", ")}`
+        finalAddOns.length > 0
+          ? ` • Add-ons: ${finalAddOns.map(getAddOnLabel).join(", ")}`
+          : "";
+      const groupText =
+        finalCoApplicants.length > 0
+          ? ` • Grupo de ${finalCoApplicants.length + 1} integrantes (${finalCoApplicants
+              .map((c) => c.fullName)
+              .join(", ")})`
           : "";
 
       await recordSystemLog({
@@ -574,14 +663,25 @@ function AdminDashboardContent() {
         actorName: profile?.fullName || "Staff",
         actorRole: profile?.role || "admin",
         targetResource: `${payload.fullName} (${cleanEmail})`,
-        details: `Cliente autorizado para ruta ${clientDestination} • Plan ${clientPlan}${addOnText}.`,
+        details: `Cliente autorizado para ruta ${clientDestination} • Plan ${clientPlan}${addOnText}${groupText}.`,
       });
 
-      setFeedback(`Cliente ${payload.fullName} registrado con éxito.`);
+      setFeedback(
+        finalCoApplicants.length > 0
+          ? `Grupo de ${payload.fullName} (${
+              finalCoApplicants.length + 1
+            } integrantes) registrado con éxito.`
+          : `Cliente ${payload.fullName} registrado con éxito.`
+      );
       setClientEmail("");
       setClientName("");
       setClientPhone("");
+      setIncludeAddOns(false);
       setClientAddOns([]);
+      setIncludeCoApplicants(false);
+      setClientCoApplicants([]);
+      setNewCoName("");
+      setNewCoIsMinor(false);
       await fetchBackofficeData();
     } catch {
       setErrorMsg("No se pudo registrar el cliente.");
@@ -945,6 +1045,9 @@ function AdminDashboardContent() {
               <div className="space-y-3">
                 {applicationsList.map((app) => {
                   const m = calculateApplicationMetrics(app);
+                  const groupCount = Array.isArray(app.coApplicants)
+                    ? app.coApplicants.length + 1
+                    : 1;
                   return (
                     <div
                       key={app.id}
@@ -965,13 +1068,20 @@ function AdminDashboardContent() {
                           <span className="rounded-full bg-brand-white border border-brand-charcoal/15 px-2.5 py-0.5 text-[10px] font-bold text-brand-charcoal">
                             {app.planTier}
                           </span>
+                          {groupCount > 1 && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-brand-charcoal/10 border border-brand-charcoal/15 px-2.5 py-0.5 text-[10px] font-bold text-brand-charcoal">
+                              <Users className="h-3 w-3 text-brand-red" />
+                              <span>Grupo ({groupCount})</span>
+                            </span>
+                          )}
                           {Array.isArray(app.addOns) &&
                             app.addOns.map((addon) => (
                               <span
                                 key={addon}
-                                className="rounded-full bg-brand-red/10 px-2.5 py-0.5 text-[10px] font-bold text-brand-red"
+                                className="inline-flex items-center gap-1 rounded-full bg-brand-red/10 px-2.5 py-0.5 text-[10px] font-bold text-brand-red"
                               >
-                                + {getAddOnLabel(addon)}
+                                {renderAddOnIcon(addon, "h-3 w-3 shrink-0")}
+                                <span>{getAddOnLabel(addon)}</span>
                               </span>
                             ))}
                           <span
@@ -1067,6 +1177,9 @@ function AdminDashboardContent() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {unassignedCases.map((app) => {
                 const m = calculateApplicationMetrics(app);
+                const groupCount = Array.isArray(app.coApplicants)
+                  ? app.coApplicants.length + 1
+                  : 1;
                 return (
                   <div
                     key={app.id}
@@ -1074,7 +1187,7 @@ function AdminDashboardContent() {
                   >
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="rounded-full bg-brand-charcoal px-2.5 py-0.5 text-[10px] font-bold text-white uppercase">
                             {app.destination === "JAPAN"
                               ? "🇯🇵 Japón"
@@ -1083,6 +1196,12 @@ function AdminDashboardContent() {
                           <span className="rounded-full bg-brand-white border border-brand-charcoal/15 px-2.5 py-0.5 text-[10px] font-bold text-brand-charcoal">
                             {app.planTier}
                           </span>
+                          {groupCount > 1 && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-brand-charcoal/10 px-2 py-0.5 text-[10px] font-bold text-brand-charcoal">
+                              <Users className="h-3 w-3 text-brand-red" />
+                              <span>Grupo ({groupCount})</span>
+                            </span>
+                          )}
                         </div>
                         <span className="text-xs font-bold text-brand-red">
                           Avance: {m.progressPercentage}%
@@ -1161,6 +1280,9 @@ function AdminDashboardContent() {
             <div className="space-y-3">
               {myAssignedCases.map((app) => {
                 const m = calculateApplicationMetrics(app);
+                const groupCount = Array.isArray(app.coApplicants)
+                  ? app.coApplicants.length + 1
+                  : 1;
                 return (
                   <div
                     key={app.id}
@@ -1176,13 +1298,20 @@ function AdminDashboardContent() {
                         <span className="rounded-full bg-brand-white border border-brand-charcoal/15 px-2.5 py-0.5 text-[10px] font-bold text-brand-charcoal">
                           {app.planTier}
                         </span>
+                        {groupCount > 1 && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-brand-charcoal/10 px-2.5 py-0.5 text-[10px] font-bold text-brand-charcoal">
+                            <Users className="h-3 w-3 text-brand-red" />
+                            <span>Grupo ({groupCount})</span>
+                          </span>
+                        )}
                         {Array.isArray(app.addOns) &&
                           app.addOns.map((addon) => (
                             <span
                               key={addon}
-                              className="rounded-full bg-brand-red/10 px-2.5 py-0.5 text-[10px] font-bold text-brand-red"
+                              className="inline-flex items-center gap-1 rounded-full bg-brand-red/10 px-2.5 py-0.5 text-[10px] font-bold text-brand-red"
                             >
-                              + {getAddOnLabel(addon)}
+                              {renderAddOnIcon(addon, "h-3 w-3 shrink-0")}
+                              <span>{getAddOnLabel(addon)}</span>
                             </span>
                           ))}
                         <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold text-emerald-800">
@@ -1263,7 +1392,7 @@ function AdminDashboardContent() {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
               <div className="space-y-1.5 lg:col-span-2">
                 <label className="block text-xs font-semibold text-brand-charcoal">
-                  Correo del Cliente
+                  Correo del Titular Principal
                 </label>
                 <input
                   type="email"
@@ -1277,7 +1406,7 @@ function AdminDashboardContent() {
 
               <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-brand-charcoal">
-                  Nombre Completo
+                  Nombre del Titular
                 </label>
                 <input
                   type="text"
@@ -1328,12 +1457,127 @@ function AdminDashboardContent() {
               </div>
             </div>
 
-            {/* SELECTOR OPCIONAL DE ADD-ONS */}
-            {availableAddOnsForNewClient.length > 0 && (
-              <div className="rounded-2xl bg-brand-platinum/35 border border-brand-charcoal/10 p-4 space-y-2.5">
-                <div className="flex items-center justify-between">
+            {/* INTERRUPTORES OPCIONALES (SWITCHES IGUALES AL SIDEBAR) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {availableAddOnsForNewClient.length > 0 && (
+                <div
+                  onClick={handleToggleIncludeAddOns}
+                  role="switch"
+                  aria-checked={includeAddOns}
+                  aria-label="Incluir Add-ons adicionales"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      handleToggleIncludeAddOns();
+                    }
+                  }}
+                  className={`cursor-pointer flex items-center justify-between gap-3 rounded-2xl border px-4 py-3.5 transition-all select-none ${
+                    includeAddOns
+                      ? "bg-brand-red/[0.04] border-brand-red/35"
+                      : "bg-brand-platinum/35 hover:bg-brand-platinum/60 border-brand-charcoal/10"
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors ${
+                        includeAddOns
+                          ? "bg-brand-charcoal text-brand-red"
+                          : "bg-brand-white text-brand-charcoal/70 border border-brand-charcoal/10"
+                      }`}
+                    >
+                      <Sparkles className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="block text-xs font-bold text-brand-charcoal">
+                        Incluir Add-ons
+                      </span>
+                      <span className="block text-[11px] text-brand-charcoal/65 truncate">
+                        {includeAddOns && clientAddOns.length > 0
+                          ? `${clientAddOns.length} seleccionado${
+                              clientAddOns.length > 1 ? "s" : ""
+                            }`
+                          : "Adelanto de cita o simulacro 1-a-1"}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-200 ${
+                      includeAddOns ? "bg-brand-red" : "bg-brand-charcoal/20"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-md transition-transform duration-200 ${
+                        includeAddOns ? "translate-x-6" : "translate-x-1"
+                      }`}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div
+                onClick={handleToggleIncludeCoApplicants}
+                role="switch"
+                aria-checked={includeCoApplicants}
+                aria-label="Incluir acompañantes o grupo familiar"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    handleToggleIncludeCoApplicants();
+                  }
+                }}
+                className={`cursor-pointer flex items-center justify-between gap-3 rounded-2xl border px-4 py-3.5 transition-all select-none ${
+                  includeCoApplicants
+                    ? "bg-brand-red/[0.04] border-brand-red/35"
+                    : "bg-brand-platinum/35 hover:bg-brand-platinum/60 border-brand-charcoal/10"
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors ${
+                      includeCoApplicants
+                        ? "bg-brand-charcoal text-brand-red"
+                        : "bg-brand-white text-brand-charcoal/70 border border-brand-charcoal/10"
+                    }`}
+                  >
+                    <Users className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="block text-xs font-bold text-brand-charcoal">
+                      Incluir acompañante(s)
+                    </span>
+                    <span className="block text-[11px] text-brand-charcoal/65 truncate">
+                      {includeCoApplicants && clientCoApplicants.length > 0
+                        ? `Grupo de ${clientCoApplicants.length + 1} integrantes`
+                        : "Pareja o grupo familiar bajo el mismo login"}
+                    </span>
+                  </div>
+                </div>
+
+                <div
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-200 ${
+                    includeCoApplicants
+                      ? "bg-brand-red"
+                      : "bg-brand-charcoal/20"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-md transition-transform duration-200 ${
+                      includeCoApplicants ? "translate-x-6" : "translate-x-1"
+                    }`}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* BLOQUE DESPLEGABLE DE ADD-ONS */}
+            {includeAddOns && availableAddOnsForNewClient.length > 0 && (
+              <div className="rounded-2xl bg-brand-platinum/35 border border-brand-charcoal/10 p-4 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                   <span className="text-xs font-bold text-brand-charcoal">
-                    Add-ons Adicionales (Opcional)
+                    Selecciona los Add-ons contratados
                   </span>
                   <span className="text-[11px] text-brand-charcoal/60">
                     Desbloquean módulos específicos en el portal del cliente
@@ -1347,22 +1591,127 @@ function AdminDashboardContent() {
                         key={addon.id}
                         type="button"
                         onClick={() => toggleClientAddOn(addon.id)}
-                        className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold border transition-all cursor-pointer ${
+                        className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold border transition-all cursor-pointer ${
                           isSelected
                             ? "bg-brand-charcoal text-white border-brand-charcoal shadow-xs"
                             : "bg-brand-white text-brand-charcoal/80 border-brand-charcoal/15 hover:border-brand-red"
                         }`}
                       >
-                        <span
-                          className={`h-2 w-2 rounded-full ${
-                            isSelected ? "bg-brand-red" : "bg-brand-charcoal/25"
-                          }`}
-                        />
-                        <span>+ {addon.label}</span>
+                        {renderAddOnIcon(
+                          addon.id,
+                          `h-3.5 w-3.5 shrink-0 ${
+                            isSelected
+                              ? "text-brand-red"
+                              : "text-brand-charcoal/55"
+                          }`
+                        )}
+                        <span>{addon.label}</span>
+                        {isSelected && (
+                          <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                        )}
                       </button>
                     );
                   })}
                 </div>
+              </div>
+            )}
+
+            {/* BLOQUE DESPLEGABLE DE ACOMPAÑANTES / GRUPO FAMILIAR */}
+            {includeCoApplicants && (
+              <div className="rounded-2xl bg-brand-platinum/35 border border-brand-charcoal/10 p-4 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                  <div className="flex items-center gap-2">
+                    <Users className="h-4 w-4 text-brand-red" />
+                    <span className="text-xs font-bold text-brand-charcoal">
+                      Integrantes adicionales del grupo (Un solo login para el
+                      titular)
+                    </span>
+                  </div>
+                  {clientCoApplicants.length > 0 && (
+                    <span className="rounded-full bg-brand-charcoal px-2.5 py-0.5 text-[10px] font-bold text-white self-start sm:self-auto">
+                      Total grupo: {clientCoApplicants.length + 1} integrantes
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                  <div className="sm:col-span-5">
+                    <input
+                      type="text"
+                      value={newCoName}
+                      onChange={(e) => setNewCoName(e.target.value)}
+                      placeholder="Nombre completo del acompañante"
+                      className="h-10 w-full rounded-xl bg-brand-white border border-brand-charcoal/15 px-3 text-xs text-brand-charcoal focus:border-brand-red focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <select
+                      aria-label="Parentesco del acompañante"
+                      value={newCoRelationship}
+                      onChange={(e) =>
+                        setNewCoRelationship(
+                          e.target.value as CoApplicantRelationship
+                        )
+                      }
+                      className="h-10 w-full rounded-xl bg-brand-white border border-brand-charcoal/15 px-3 text-xs font-semibold text-brand-charcoal focus:border-brand-red focus:outline-none"
+                    >
+                      {RELATIONSHIPS.map((rel) => (
+                        <option key={rel} value={rel}>
+                          {rel}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-brand-charcoal cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={newCoIsMinor}
+                        onChange={(e) => setNewCoIsMinor(e.target.checked)}
+                        className="h-4 w-4 rounded border-brand-charcoal/30 text-brand-red focus:ring-brand-red cursor-pointer"
+                      />
+                      <span>Menor de edad</span>
+                    </label>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <button
+                      type="button"
+                      disabled={!newCoName.trim()}
+                      onClick={handleAddDraftCoApplicant}
+                      className="w-full inline-flex items-center justify-center gap-1.5 h-10 rounded-xl bg-brand-charcoal hover:bg-brand-red text-xs font-bold text-white disabled:opacity-40 transition-all cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Agregar</span>
+                    </button>
+                  </div>
+                </div>
+
+                {clientCoApplicants.length > 0 && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {clientCoApplicants.map((co) => (
+                      <div
+                        key={co.id}
+                        className="inline-flex items-center gap-2 rounded-xl bg-brand-white border border-brand-charcoal/15 px-3 py-1.5 text-xs"
+                      >
+                        <span className="font-bold text-brand-charcoal">
+                          {co.fullName}
+                        </span>
+                        <span className="rounded bg-brand-platinum px-1.5 py-0.5 text-[10px] font-bold text-brand-charcoal/75">
+                          {co.relationship}
+                          {co.isMinor ? " • Menor" : ""}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveDraftCoApplicant(co.id)}
+                          className="text-brand-charcoal/45 hover:text-brand-red cursor-pointer"
+                          aria-label={`Quitar a ${co.fullName}`}
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1373,7 +1722,11 @@ function AdminDashboardContent() {
                 className="inline-flex items-center gap-2 rounded-full bg-brand-red px-7 py-3 text-xs font-semibold text-brand-white shadow-md hover:bg-brand-red/90 disabled:opacity-50 transition-all cursor-pointer"
               >
                 <UserPlus className="h-4 w-4" />
-                <span>Dar de Alta Cliente</span>
+                <span>
+                  {includeCoApplicants && clientCoApplicants.length > 0
+                    ? `Dar de Alta Grupo (${clientCoApplicants.length + 1})`
+                    : "Dar de Alta Cliente"}
+                </span>
               </button>
             </div>
           </form>
@@ -1397,6 +1750,9 @@ function AdminDashboardContent() {
                   const m = calculateApplicationMetrics(activeApp);
                   const displayPlan = activeApp?.planTier || c.planTier;
                   const displayAddOns = activeApp?.addOns || c.addOns || [];
+                  const displayCoApplicants =
+                    activeApp?.coApplicants || c.coApplicants || [];
+                  const groupCount = displayCoApplicants.length + 1;
 
                   return (
                     <div
@@ -1419,12 +1775,19 @@ function AdminDashboardContent() {
                               ? `Activo (${m.progressPercentage}%)`
                               : "Pendiente 1er Login"}
                           </span>
+                          {groupCount > 1 && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-brand-charcoal/10 px-2 py-0.5 text-[10px] font-bold text-brand-charcoal">
+                              <Users className="h-3 w-3 text-brand-red" />
+                              <span>Grupo ({groupCount})</span>
+                            </span>
+                          )}
                           {displayAddOns.map((addon) => (
                             <span
                               key={addon}
-                              className="rounded-full bg-brand-red/10 px-2 py-0.5 text-[10px] font-bold text-brand-red"
+                              className="inline-flex items-center gap-1 rounded-full bg-brand-red/10 px-2 py-0.5 text-[10px] font-bold text-brand-red"
                             >
-                              + {getAddOnLabel(addon)}
+                              {renderAddOnIcon(addon, "h-3 w-3 shrink-0")}
+                              <span>{getAddOnLabel(addon)}</span>
                             </span>
                           ))}
                         </div>

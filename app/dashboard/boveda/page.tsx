@@ -1,7 +1,7 @@
 // app/dashboard/boveda/page.tsx
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { DashboardLayout } from "@/components/dashboard/DashboardLayout";
 import { useAuth } from "@/context/AuthContext";
 import { db, storage } from "@/lib/firebase/config";
@@ -12,11 +12,12 @@ import {
   calculateApplicationMetrics,
   formatDisplayName,
   getDefaultDocumentsByDestination,
+  getDefaultDocumentsForApplicant,
   recordSystemLog,
   sendInternalNotification,
 } from "@/lib/firebase/db";
 import { optimizeImageForVault } from "@/lib/utils/imageOptimizer";
-import { VaultDocumentItem } from "@/types/visa";
+import { CoApplicantItem, VaultDocumentItem } from "@/types/visa";
 import {
   FolderLock,
   UploadCloud,
@@ -27,6 +28,7 @@ import {
   ExternalLink,
   ShieldCheck,
   Lock,
+  Users,
   X,
 } from "lucide-react";
 
@@ -34,24 +36,74 @@ const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB máximo
 
 export default function BovedaPage() {
   const { user, profile, application } = useAuth();
+  const [selectedApplicantId, setSelectedApplicantId] =
+    useState<string>("primary");
   const [uploadingDocId, setUploadingDocId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
 
-  const defaultDocs = getDefaultDocumentsByDestination(
-    application?.destination || "USA"
-  );
-  const rawDocs = application?.documents;
-  const extractedDocs: VaultDocumentItem[] = Array.isArray(rawDocs)
-    ? rawDocs
-    : rawDocs && typeof rawDocs === "object"
-    ? (Object.values(rawDocs).filter(
-        (d) => d && typeof d === "object" && "id" in d
-      ) as VaultDocumentItem[])
+  const destination = application?.destination || "USA";
+  const coApplicants: CoApplicantItem[] = Array.isArray(
+    application?.coApplicants
+  )
+    ? application.coApplicants
     : [];
+  const isGroupApplication = coApplicants.length > 0;
 
-  const currentDocs: VaultDocumentItem[] =
-    extractedDocs.length > 0 ? extractedDocs : defaultDocs;
+  const activeCoApplicant =
+    selectedApplicantId === "primary"
+      ? null
+      : coApplicants.find((c) => c.id === selectedApplicantId) || null;
+
+  useEffect(() => {
+    if (
+      selectedApplicantId !== "primary" &&
+      !coApplicants.some((c) => c.id === selectedApplicantId)
+    ) {
+      setSelectedApplicantId("primary");
+    }
+  }, [selectedApplicantId, coApplicants]);
+
+  const getPrimaryDocs = (): VaultDocumentItem[] => {
+    const defaultDocs = getDefaultDocumentsByDestination(destination);
+    const rawDocs = application?.documents;
+    const extractedDocs: VaultDocumentItem[] = Array.isArray(rawDocs)
+      ? rawDocs
+      : rawDocs && typeof rawDocs === "object"
+      ? (Object.values(rawDocs).filter(
+          (d) => d && typeof d === "object" && "id" in d
+        ) as VaultDocumentItem[])
+      : [];
+    return extractedDocs.length > 0 ? extractedDocs : defaultDocs;
+  };
+
+  const getCoApplicantDocs = (co: CoApplicantItem): VaultDocumentItem[] => {
+    if (Array.isArray(co.documents) && co.documents.length > 0) {
+      return co.documents;
+    }
+    return getDefaultDocumentsForApplicant(destination, co.isMinor);
+  };
+
+  const primaryDocs = getPrimaryDocs();
+  const currentDocs: VaultDocumentItem[] = activeCoApplicant
+    ? getCoApplicantDocs(activeCoApplicant)
+    : primaryDocs;
+
+  const countDocProgress = (docs: VaultDocumentItem[]) => {
+    const req = docs.filter((d) => d.required);
+    const total = req.length || docs.length;
+    const uploaded = req.filter(
+      (d) => d.status === "uploaded" || d.status === "verified" || Boolean(d.fileUrl)
+    ).length;
+    const hasRejected = docs.some((d) => d.status === "rejected");
+    return { uploaded, total, hasRejected };
+  };
+
+  const handleSelectApplicant = (nextId: string) => {
+    setSelectedApplicantId(nextId);
+    setFeedback("");
+    setErrorMsg("");
+  };
 
   const handleUploadVaultDocument = async (
     docItem: VaultDocumentItem,
@@ -91,7 +143,10 @@ export default function BovedaPage() {
       });
 
       const safeFileName = processedFile.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const storagePath = `vault/${user.uid}/${docItem.id}_${Date.now()}_${safeFileName}`;
+      const filePrefix = activeCoApplicant
+        ? `co_${activeCoApplicant.id}_${docItem.id}`
+        : docItem.id;
+      const storagePath = `vault/${user.uid}/${filePrefix}_${Date.now()}_${safeFileName}`;
       const fileRef = ref(storage, storagePath);
 
       await uploadBytes(fileRef, processedFile);
@@ -115,34 +170,70 @@ export default function BovedaPage() {
       const cleanActorName = formatDisplayName(
         profile?.fullName || user.displayName || "Cliente"
       );
+      const targetMemberLabel = activeCoApplicant
+        ? `${formatDisplayName(activeCoApplicant.fullName)} (${
+            activeCoApplicant.relationship
+          })`
+        : cleanActorName;
 
       const auditEntry = buildAuditLogEntry(
-        `Carga en Bóveda PII: ${docItem.title}`,
-        `Archivo cargado: ${processedFile.name} (${Math.round(
+        activeCoApplicant
+          ? `Carga en Bóveda PII (${formatDisplayName(
+              activeCoApplicant.fullName
+            )}): ${docItem.title}`
+          : `Carga en Bóveda PII: ${docItem.title}`,
+        `Archivo cargado para ${targetMemberLabel}: ${processedFile.name} (${Math.round(
           processedFile.size / 1024
         )} KB).`,
         cleanActorName,
         profile?.role || "client"
       );
 
-      const updatedAppSnapshot = {
-        ...application,
-        documents: updatedDocuments,
-      };
-      const nextMetrics = calculateApplicationMetrics(updatedAppSnapshot);
-
       const existingAuditLogs = Array.isArray(application.auditLogs)
         ? application.auditLogs
         : [];
 
-      await updateDoc(doc(db, "applications", application.id), {
-        documents: updatedDocuments,
-        progressPercentage: nextMetrics.progressPercentage,
-        currentStep: nextMetrics.currentStep,
-        status: nextMetrics.autoStatus,
-        auditLogs: [auditEntry, ...existingAuditLogs],
-        updatedAt: now,
-      });
+      if (activeCoApplicant) {
+        const updatedCoApplicants: CoApplicantItem[] = coApplicants.map((c) =>
+          c.id === activeCoApplicant.id
+            ? {
+                ...c,
+                documents: updatedDocuments,
+                updatedAt: now,
+              }
+            : c
+        );
+
+        const updatedAppSnapshot = {
+          ...application,
+          coApplicants: updatedCoApplicants,
+        };
+        const nextMetrics = calculateApplicationMetrics(updatedAppSnapshot);
+
+        await updateDoc(doc(db, "applications", application.id), {
+          coApplicants: updatedCoApplicants,
+          progressPercentage: nextMetrics.progressPercentage,
+          currentStep: nextMetrics.currentStep,
+          status: nextMetrics.autoStatus,
+          auditLogs: [auditEntry, ...existingAuditLogs],
+          updatedAt: now,
+        });
+      } else {
+        const updatedAppSnapshot = {
+          ...application,
+          documents: updatedDocuments,
+        };
+        const nextMetrics = calculateApplicationMetrics(updatedAppSnapshot);
+
+        await updateDoc(doc(db, "applications", application.id), {
+          documents: updatedDocuments,
+          progressPercentage: nextMetrics.progressPercentage,
+          currentStep: nextMetrics.currentStep,
+          status: nextMetrics.autoStatus,
+          auditLogs: [auditEntry, ...existingAuditLogs],
+          updatedAt: now,
+        });
+      }
 
       await recordSystemLog({
         category: "PII_VAULT",
@@ -151,7 +242,7 @@ export default function BovedaPage() {
         actorEmail: user.email || "cliente",
         actorName: cleanActorName,
         actorRole: profile?.role || "client",
-        targetResource: `${cleanActorName} (${application.destination})`,
+        targetResource: `${targetMemberLabel} (${application.destination})`,
         details: `Soporte "${docItem.title}" cifrado en Bóveda (${Math.round(
           processedFile.size / 1024
         )} KB).`,
@@ -159,13 +250,13 @@ export default function BovedaPage() {
 
       await sendInternalNotification(
         application.assignedAdvisorId || "STAFF",
-        `Nuevo soporte en Bóveda: ${cleanActorName}`,
-        `${cleanActorName} subió "${docItem.title}" para revisión legal.`,
+        `Nuevo soporte en Bóveda: ${targetMemberLabel}`,
+        `${cleanActorName} subió "${docItem.title}" para ${targetMemberLabel}.`,
         `/dashboard/admin/caso/${application.id}`
       );
 
       setFeedback(
-        `¡Documento "${docItem.title}" cifrado y cargado correctamente en tu Bóveda!`
+        `¡Documento "${docItem.title}" para ${targetMemberLabel} cifrado y cargado correctamente!`
       );
     } catch {
       setErrorMsg(
@@ -207,6 +298,14 @@ export default function BovedaPage() {
     }
   };
 
+  const primaryName = formatDisplayName(
+    application?.formData?.fullName ||
+      application?.clientName ||
+      profile?.fullName ||
+      "Titular"
+  );
+  const primaryProgress = countDocProgress(primaryDocs);
+
   return (
     <DashboardLayout>
       <div className="space-y-8 font-sans">
@@ -219,7 +318,7 @@ export default function BovedaPage() {
             </div>
             <h2 className="font-display text-2xl sm:text-3xl font-bold">
               Expediente Documental —{" "}
-              {application?.destination === "JAPAN"
+              {destination === "JAPAN"
                 ? "🇯🇵 Japón (MOFA)"
                 : "🇺🇸 Estados Unidos (B1/B2)"}
             </h2>
@@ -240,6 +339,78 @@ export default function BovedaPage() {
             </p>
           </div>
         </div>
+
+        {/* SELECTOR DE INTEGRANTE (SOLO PARA PAREJAS / GRUPOS FAMILIARES) */}
+        {isGroupApplication && (
+          <div className="rounded-2xl bg-brand-white border border-brand-charcoal/10 p-4 shadow-2xs space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-brand-charcoal">
+                <Users className="h-4 w-4 text-brand-red" />
+                <span>Selecciona el integrante para cargar sus documentos:</span>
+              </div>
+              {activeCoApplicant?.isMinor && (
+                <span className="rounded-full bg-amber-500/15 px-3 py-1 text-[10px] font-bold text-amber-900">
+                  Requisitos adaptados para menor de edad
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              <button
+                type="button"
+                onClick={() => handleSelectApplicant("primary")}
+                className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold whitespace-nowrap transition-all cursor-pointer shrink-0 border ${
+                  selectedApplicantId === "primary"
+                    ? "bg-brand-charcoal text-white border-brand-charcoal shadow-xs"
+                    : "bg-brand-platinum/40 text-brand-charcoal/80 border-brand-charcoal/10 hover:border-brand-red"
+                }`}
+              >
+                <span>{primaryName}</span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                    primaryProgress.hasRejected
+                      ? "bg-brand-red text-white"
+                      : selectedApplicantId === "primary"
+                      ? "bg-white/15 text-white"
+                      : "bg-brand-white text-brand-charcoal/70"
+                  }`}
+                >
+                  Titular • {primaryProgress.uploaded}/{primaryProgress.total}
+                </span>
+              </button>
+
+              {coApplicants.map((co) => {
+                const isSelected = selectedApplicantId === co.id;
+                const progress = countDocProgress(getCoApplicantDocs(co));
+                return (
+                  <button
+                    key={co.id}
+                    type="button"
+                    onClick={() => handleSelectApplicant(co.id)}
+                    className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold whitespace-nowrap transition-all cursor-pointer shrink-0 border ${
+                      isSelected
+                        ? "bg-brand-charcoal text-white border-brand-charcoal shadow-xs"
+                        : "bg-brand-platinum/40 text-brand-charcoal/80 border-brand-charcoal/10 hover:border-brand-red"
+                    }`}
+                  >
+                    <span>{formatDisplayName(co.fullName)}</span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                        progress.hasRejected
+                          ? "bg-brand-red text-white"
+                          : isSelected
+                          ? "bg-white/15 text-white"
+                          : "bg-brand-white text-brand-charcoal/70"
+                      }`}
+                    >
+                      {co.relationship} • {progress.uploaded}/{progress.total}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {feedback && (
           <div className="flex items-center justify-between gap-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-4 text-xs font-semibold text-emerald-800">
@@ -284,7 +455,7 @@ export default function BovedaPage() {
 
             return (
               <div
-                key={docItem.id}
+                key={`${selectedApplicantId}_${docItem.id}`}
                 className={`rounded-3xl bg-brand-white border-2 p-6 shadow-2xs flex flex-col justify-between gap-5 transition-all ${
                   docItem.status === "rejected"
                     ? "border-brand-red"

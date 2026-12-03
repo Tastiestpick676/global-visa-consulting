@@ -235,7 +235,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             allowedData.destination || "USA",
             allowedData.role || "client",
             allowedData.planTier || "Priority Pro",
-            allowedData.addOns || []
+            allowedData.addOns || [],
+            allowedData.coApplicants || []
           );
           existingUserSnap = await getDoc(userRef);
         }
@@ -419,7 +420,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           allowedData.destination || "USA",
           allowedData.role || "client",
           allowedData.planTier || "Priority Pro",
-          allowedData.addOns || []
+          allowedData.addOns || [],
+          allowedData.coApplicants || []
         );
         userSnap = await getDoc(doc(db, "users", cred.user.uid)).catch(
           () => null
@@ -541,7 +543,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           allowedData.destination || "USA",
           allowedData.role || "client",
           allowedData.planTier || "Priority Pro",
-          allowedData.addOns || []
+          allowedData.addOns || [],
+          allowedData.coApplicants || []
         );
         userSnap = await getDoc(doc(db, "users", cred.user.uid)).catch(
           () => null

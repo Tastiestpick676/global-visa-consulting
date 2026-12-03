@@ -22,6 +22,56 @@ export interface RescheduleTracking {
   updatedAt?: string;
 }
 
+export interface LegalConsentRecord {
+  accepted: boolean;
+  version: string;
+  acceptedAt: string;
+  userAgent?: string;
+}
+
+export type InternalNoteCategory =
+  | "handover"
+  | "risk_214b"
+  | "financial"
+  | "followup";
+
+export interface InternalNoteItem {
+  id: string;
+  content: string;
+  category: InternalNoteCategory;
+  pinned?: boolean;
+  authorId: string;
+  authorName: string;
+  authorRole: UserRole;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type CoApplicantRelationship =
+  | "Cónyuge / Pareja"
+  | "Hijo / Hija"
+  | "Padre / Madre"
+  | "Hermano / Hermana"
+  | "Acompañante";
+
+export interface PreApprovedCoApplicant {
+  id: string;
+  fullName: string;
+  relationship: CoApplicantRelationship;
+  isMinor: boolean;
+}
+
+export interface CoApplicantItem {
+  id: string;
+  fullName: string;
+  relationship: CoApplicantRelationship;
+  isMinor: boolean;
+  formData: SmartFormData;
+  documents: VaultDocumentItem[];
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export type UserRole = "client" | "advisor" | "admin";
 
 export type ApplicationStatus =
@@ -43,6 +93,7 @@ export interface PreApprovedUser {
   destination: DestinationCountry;
   planTier: PlanTier;
   addOns?: AddOnType[];
+  coApplicants?: PreApprovedCoApplicant[];
   createdBy?: string;
   createdAt: string;
 }
@@ -59,6 +110,7 @@ export interface UserProfile {
   planTier?: PlanTier;
   addOns?: AddOnType[];
   bookingUrl?: string;
+  legalConsent?: LegalConsentRecord;
   createdAt: string;
   updatedAt?: string;
 }
@@ -81,6 +133,8 @@ export interface OfficialDeliverableItem {
   id: string;
   label: string;
   description?: string;
+  applicantId?: string;
+  applicantName?: string;
   fileName: string;
   fileUrl: string;
   storagePath?: string;
@@ -163,6 +217,7 @@ export interface VisaApplication {
   visaType: string;
   planTier: PlanTier;
   addOns?: AddOnType[];
+  coApplicants?: CoApplicantItem[];
   rescheduleTracking?: RescheduleTracking;
   status: ApplicationStatus;
   currentStep: number;
